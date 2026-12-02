@@ -18,6 +18,25 @@ pub struct PageWindow {
 pub struct ScreenPage {
     /// Blocks on this screen, in reading order.
     pub slices: Vec<TextSlice>,
+    /// Where the screen's first displayed character sits in the chapter's text.
+    pub start: SourceAnchor,
+}
+
+/// A position in a chapter's text: a block index and a byte offset into that block's text.
+///
+/// The derived order compares the block first and the byte second, which is reading order.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SourceAnchor {
+    /// Index of the block in the chapter.
+    pub block: usize,
+    /// Byte offset into the block's text.
+    pub byte: usize,
+}
+
+/// One wrapped line and the byte offset, in its block's text, of its first character.
+struct Line {
+    text: String,
+    start: usize,
 }
 
 /// A heading or paragraph fragment. `text` is wrapped with `\n` between lines.
@@ -86,8 +105,9 @@ pub fn paginate(blocks: &[TextBlock], window: PageWindow) -> Vec<ScreenPage> {
     let body_columns = column_budget(inner_w, char_px(font_px));
     let mut pages = Vec::new();
     let mut slices = Vec::new();
+    let mut start = SourceAnchor::default();
     let mut used = 0usize;
-    for block in blocks {
+    for (index, block) in blocks.iter().enumerate() {
         let (kind, text) = block_parts(block);
         let columns = match kind {
             SliceKind::Paragraph => body_columns,
@@ -100,12 +120,12 @@ pub fn paginate(blocks: &[TextBlock], window: PageWindow) -> Vec<ScreenPage> {
         let mut offset = 0usize;
         while offset < lines.len() {
             if used >= rows {
-                push_page(&mut pages, &mut slices);
+                push_page(&mut pages, &mut slices, start);
                 used = 0;
             }
             if used > 0 {
                 if used.saturating_add(1) >= rows {
-                    push_page(&mut pages, &mut slices);
+                    push_page(&mut pages, &mut slices, start);
                     used = 0;
                     continue;
                 }
@@ -114,28 +134,46 @@ pub fn paginate(blocks: &[TextBlock], window: PageWindow) -> Vec<ScreenPage> {
             let room = rows.saturating_sub(used).max(1);
             let rest = lines.len().saturating_sub(offset);
             if used > 0 && rest <= rows && rest > room {
-                push_page(&mut pages, &mut slices);
+                push_page(&mut pages, &mut slices, start);
                 used = 0;
                 continue;
             }
             let take = room.min(rest);
-            let text = lines[offset..offset.saturating_add(take)].join("\n");
+            if slices.is_empty() {
+                start = SourceAnchor {
+                    block: index,
+                    byte: lines[offset].start,
+                };
+            }
+            let text = lines[offset..offset.saturating_add(take)]
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
             slices.push(TextSlice { kind, text });
             used = used.saturating_add(take);
             offset = offset.saturating_add(take);
         }
     }
-    push_page(&mut pages, &mut slices);
+    push_page(&mut pages, &mut slices, start);
     pages
 }
 
-fn push_page(pages: &mut Vec<ScreenPage>, slices: &mut Vec<TextSlice>) {
+fn push_page(pages: &mut Vec<ScreenPage>, slices: &mut Vec<TextSlice>, start: SourceAnchor) {
     if slices.is_empty() {
         return;
     }
     pages.push(ScreenPage {
         slices: std::mem::take(slices),
+        start,
     });
+}
+
+/// The last screen whose start is at or before `anchor`, or 0: the screen holding `anchor`.
+pub fn screen_of(pages: &[ScreenPage], anchor: SourceAnchor) -> usize {
+    pages
+        .partition_point(|page| page.start <= anchor)
+        .saturating_sub(1)
 }
 
 fn block_parts(block: &TextBlock) -> (SliceKind, &str) {
@@ -166,24 +204,34 @@ fn row_budget(inner_px: u32, line_px: u32) -> usize {
     }
 }
 
-fn wrap_lines(text: &str, columns: usize) -> Vec<String> {
+fn wrap_lines(text: &str, columns: usize) -> Vec<Line> {
     let columns = columns.max(1);
     let mut lines = Vec::new();
     let mut current = String::new();
+    let mut current_start = 0usize;
     let mut count = 0usize;
-    for word in text.split_whitespace() {
+    for (offset, word) in folio_reader::word_spans(text) {
         let word_chars = word.chars().count();
         if word_chars > columns {
             if !current.is_empty() {
-                lines.push(std::mem::take(&mut current));
+                lines.push(Line {
+                    text: std::mem::take(&mut current),
+                    start: current_start,
+                });
             }
             let mut rest = word;
+            let mut rest_start = offset;
             while rest.chars().count() > columns {
                 let (head, tail) = split_at_chars(rest, columns);
-                lines.push(head.to_owned());
+                lines.push(Line {
+                    text: head.to_owned(),
+                    start: rest_start,
+                });
+                rest_start = rest_start.saturating_add(head.len());
                 rest = tail;
             }
             current = rest.to_owned();
+            current_start = rest_start;
             count = rest.chars().count();
             continue;
         }
@@ -193,11 +241,17 @@ fn wrap_lines(text: &str, columns: usize) -> Vec<String> {
             word_chars.saturating_add(1)
         };
         if count.saturating_add(needed) > columns {
-            lines.push(std::mem::take(&mut current));
+            lines.push(Line {
+                text: std::mem::take(&mut current),
+                start: current_start,
+            });
             current.push_str(word);
+            current_start = offset;
             count = word_chars;
         } else {
-            if !current.is_empty() {
+            if current.is_empty() {
+                current_start = offset;
+            } else {
                 current.push(' ');
             }
             current.push_str(word);
@@ -205,7 +259,10 @@ fn wrap_lines(text: &str, columns: usize) -> Vec<String> {
         }
     }
     if !current.is_empty() {
-        lines.push(current);
+        lines.push(Line {
+            text: current,
+            start: current_start,
+        });
     }
     lines
 }
@@ -219,8 +276,18 @@ fn split_at_chars(text: &str, count: usize) -> (&str, &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{paginate, PageWindow};
+    use super::{paginate, screen_of, PageWindow, ScreenPage, SourceAnchor};
     use crate::session::TextBlock;
+
+    fn text_of(block: &TextBlock) -> &str {
+        match block {
+            TextBlock::Heading { text, .. } | TextBlock::Paragraph { text } => text,
+        }
+    }
+
+    fn first_line(page: &ScreenPage) -> &str {
+        page.slices[0].text.lines().next().unwrap_or("")
+    }
 
     fn window(width_px: u32, height_px: u32) -> PageWindow {
         PageWindow {
@@ -280,6 +347,81 @@ mod tests {
         assert!(heading_page.slices[0].text.contains("Down"));
         assert!(heading_page.slices[0].text.contains("hole"));
         assert!(!heading_page.slices[0].text.contains("nine"));
+    }
+
+    #[test]
+    fn screen_starts_are_in_reading_order_and_slice_to_the_screens_first_text() {
+        let blocks = vec![
+            TextBlock::Heading {
+                level: 1,
+                text: "Chapter one".to_owned(),
+            },
+            TextBlock::Paragraph {
+                text: "alpha beta gamma ".repeat(30),
+            },
+            TextBlock::Paragraph {
+                text: "delta epsilon ".repeat(30),
+            },
+        ];
+        let pages = paginate(&blocks, window(160, 120));
+        assert!(pages.len() > 3, "pages: {}", pages.len());
+        assert_eq!(pages[0].start, SourceAnchor::default());
+        for pair in pages.windows(2) {
+            assert!(pair[0].start < pair[1].start);
+        }
+        for page in &pages {
+            let source = &text_of(&blocks[page.start.block])[page.start.byte..];
+            assert!(source.starts_with(first_line(page)), "{source:?}");
+        }
+    }
+
+    #[test]
+    fn a_long_word_spanning_three_screens_maps_back_to_its_start() {
+        let long = "x".repeat(70);
+        let blocks = vec![TextBlock::Paragraph {
+            text: format!("one {long}"),
+        }];
+        let pages = paginate(&blocks, window(160, 120));
+        let word = SourceAnchor { block: 0, byte: 4 };
+        let tail = SourceAnchor { block: 0, byte: 73 };
+        assert!(pages.len() >= 3, "pages: {}", pages.len());
+        assert_eq!(screen_of(&pages, word), 0);
+        assert_eq!(screen_of(&pages, tail), pages.len() - 1);
+        assert!(pages[pages.len() - 1].start > word);
+    }
+
+    #[test]
+    fn a_repeated_phrase_maps_to_its_own_screen() {
+        let text = "the same words again ".repeat(12);
+        let blocks = vec![TextBlock::Paragraph { text: text.clone() }];
+        let pages = paginate(&blocks, window(160, 120));
+        assert!(pages.len() > 1);
+        let second = pages[1].start;
+        assert_eq!(screen_of(&pages, second), 1);
+        let before = SourceAnchor {
+            block: 0,
+            byte: second.byte - 1,
+        };
+        assert_eq!(screen_of(&pages, before), 0);
+    }
+
+    #[test]
+    fn a_heading_moved_intact_starts_its_screen() {
+        let blocks = vec![
+            TextBlock::Paragraph {
+                text: "one two three four five six seven eight nine ten".to_owned(),
+            },
+            TextBlock::Heading {
+                level: 1,
+                text: "Down the rabbit hole".to_owned(),
+            },
+        ];
+        let pages = paginate(&blocks, window(164, 236));
+        let heading = pages
+            .iter()
+            .position(|page| page.slices[0].text.contains("Down"))
+            .expect("heading page");
+        assert_eq!(pages[heading].start, SourceAnchor { block: 1, byte: 0 });
     }
 
     #[test]

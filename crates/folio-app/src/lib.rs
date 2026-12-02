@@ -12,6 +12,8 @@ pub mod library_paths;
 #[cfg(any(test, feature = "desktop", feature = "mobile"))]
 mod paginate;
 pub mod reader;
+#[cfg(any(test, feature = "desktop", feature = "mobile"))]
+mod rsvp;
 pub mod search;
 pub mod session;
 pub mod settings;

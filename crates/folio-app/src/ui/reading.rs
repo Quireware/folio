@@ -10,6 +10,14 @@ use super::kavita::{local_font, local_image_style, local_paragraph_css, reader_m
 use super::{zone_tapped, ModelSignal};
 
 pub(super) fn reading_screen(model: ModelSignal) -> Element {
+    if model
+        .read()
+        .open
+        .as_ref()
+        .is_some_and(|open| open.rsvp.is_some())
+    {
+        return super::rsvp::rsvp_screen(model);
+    }
     let view = {
         let guard = model.read();
         guard.open.as_ref().map(|open| {
@@ -238,7 +246,7 @@ fn progress_percent(frame: &Frame) -> usize {
     }
 }
 
-fn paper_colors(paper: &str) -> String {
+pub(super) fn paper_colors(paper: &str) -> String {
     let theme = match paper {
         "sepia" => folio_reader::Theme::Sepia,
         "dark" => folio_reader::Theme::Dark,
@@ -248,4 +256,4 @@ fn paper_colors(paper: &str) -> String {
     folio_reader::theme_css(theme, "").to_owned()
 }
 
-const ZONE: &str = "flex:1;min-width:48px;height:100%;margin:0;padding:0;border:0;outline:none;background:transparent;color:transparent;";
+pub(super) const ZONE: &str = "flex:1;min-width:48px;height:100%;margin:0;padding:0;border:0;outline:none;background:transparent;color:transparent;";

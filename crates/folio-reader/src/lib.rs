@@ -10,6 +10,7 @@ mod dict;
 mod kavita;
 mod position;
 mod preload;
+mod rsvp;
 mod search;
 mod style;
 mod tts;
@@ -30,6 +31,11 @@ pub use kavita::{
 };
 pub use position::{CfiPosition, PagePosition};
 pub use preload::{forward_window, reverse_preload, PreloadPlan};
+pub use rsvp::{
+    clamp_wpm, em_fifths, hold_ms, pivot, remaining_ms, sentence_back, sentence_forward, step_wpm,
+    tick_loop, word_spans, words, BlockKind, Pace, RsvpBlock, Shown, Word, DEFAULT_WPM,
+    MAX_CHAPTER_WORDS, MAX_FLASH, MAX_WPM, MIN_WPM, SHOWN_POLL, WPM_STEP,
+};
 pub use search::{search_chapters, SearchHit};
 pub use style::{
     paragraph_css, reader_font, stack_css, theme_css, typography_css, BackStack, CssError,

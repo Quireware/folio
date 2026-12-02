@@ -6,9 +6,13 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "desktop")]
-use dioxus::desktop::{use_asset_handler, wry::http};
+use dioxus::desktop::{
+    tao::event as window_event, use_asset_handler, use_wry_event_handler, wry::http,
+};
 #[cfg(all(feature = "mobile", not(feature = "desktop")))]
-use dioxus::mobile::{use_asset_handler, wry::http};
+use dioxus::mobile::{
+    tao::event as window_event, use_asset_handler, use_wry_event_handler, wry::http,
+};
 use dioxus::prelude::*;
 use folio_platform::SecretStore;
 use folio_reader::{reading_action, ReadDirection, Side, TapZones, ZoneAction};
@@ -41,6 +45,7 @@ mod library;
 mod page_drawer;
 mod places;
 mod reading;
+mod rsvp;
 
 use library::library_screen;
 use page_drawer::{Drawn, PageDrawer};
@@ -155,6 +160,13 @@ struct AppModel {
     browse: Option<FolderBrowser>,
     /// What the current or last scan reported, shown under Rescan.
     scan_status: String,
+    /// Speed-reading speed in words per minute, saved as `reader.rsvp_wpm`.
+    rsvp_wpm: u32,
+    /// Incremented by every Play, Pause, sentence move and Exit, so that a ticker from an
+    /// earlier Play stops without touching the screen.
+    rsvp_epoch: u64,
+    /// The speed-reading message the reader menu and the paused player show.
+    rsvp_note: String,
 }
 
 struct OpenState {
@@ -171,6 +183,8 @@ struct OpenState {
     drawer: Option<PageDrawer>,
     /// `AppModel::pdf_epoch` at the opening that made this book open.
     epoch: u64,
+    /// Speed reading over the current chapter, while the player is open.
+    rsvp: Option<rsvp::Rsvp>,
 }
 
 struct Place {
@@ -240,6 +254,9 @@ impl AppModel {
             path_error: String::new(),
             browse: None,
             scan_status: String::new(),
+            rsvp_wpm: folio_reader::DEFAULT_WPM,
+            rsvp_epoch: 0,
+            rsvp_note: String::new(),
         }
     }
 }
@@ -253,6 +270,11 @@ fn app() -> Element {
     let model = use_signal_sync(AppModel::new);
     use_hook(|| start_scan(model, ScanScope::Full));
     let covers = use_hook(|| cover_dir(&app_files_dir()));
+    use_wry_event_handler(move |event, _| {
+        if hides_the_reader(event) {
+            rsvp::pause_rsvp(model);
+        }
+    });
     use_asset_handler(COVER_ROUTE, move |request, responder| {
         responder.respond(cover_response(&covers, request.uri().path()));
     });
@@ -284,6 +306,19 @@ fn app() -> Element {
             }
         }
     }
+}
+
+/// Whether `event` means the reader can no longer be seen: Android suspending the app, or the
+/// window losing focus.
+fn hides_the_reader<T: 'static>(event: &window_event::Event<'_, T>) -> bool {
+    matches!(
+        event,
+        window_event::Event::Suspended
+            | window_event::Event::WindowEvent {
+                event: window_event::WindowEvent::Focused(false),
+                ..
+            }
+    )
 }
 
 /// The `covers` asset handler's answer: the stored image with its media type, or 404.
@@ -816,6 +851,7 @@ fn apply_open(mut model: ModelSignal, book_id: String, opened: Result<OpenedBook
         picture,
         drawer,
         epoch,
+        rsvp: None,
     });
 }
 
@@ -888,6 +924,7 @@ fn close_book(mut model: ModelSignal) {
         kavita::close_remote(model);
         return;
     }
+    rsvp::finish(&mut model.write());
     let (session_id, pages) = {
         let guard = model.read();
         match &guard.open {
@@ -932,7 +969,11 @@ fn zone_tapped(model: ModelSignal, side: Side) {
 
 fn toggle_menu(mut model: ModelSignal) {
     let menu = model.read().menu;
-    model.write().menu = !menu;
+    let mut guard = model.write();
+    guard.menu = !menu;
+    if menu {
+        guard.rsvp_note.clear();
+    }
 }
 
 fn turn(model: ModelSignal, direction: Direction) {
@@ -1625,6 +1666,9 @@ fn apply_snapshot(mut model: ModelSignal, mut snapshot: LibrarySnapshot) {
     };
     let indent = setting_value(&snapshot, "reader.indent") == Some("on");
     let hide_progress = setting_value(&snapshot, "reader.hide_progress") == Some("on");
+    let rsvp_wpm = setting_value(&snapshot, "reader.rsvp_wpm")
+        .and_then(|value| value.parse::<u32>().ok())
+        .map_or(folio_reader::DEFAULT_WPM, folio_reader::clamp_wpm);
     let follow_font = setting_value(&snapshot, "reader.follow_font") == Some("on");
     let wifi_only = setting_value(&snapshot, "kavita.wifi_only") != Some("off");
     let library_paths = setting_value(&snapshot, LIBRARY_PATHS_KEY)
@@ -1663,6 +1707,7 @@ fn apply_snapshot(mut model: ModelSignal, mut snapshot: LibrarySnapshot) {
     guard.align = align.to_owned();
     guard.indent = indent;
     guard.hide_progress = hide_progress;
+    guard.rsvp_wpm = rsvp_wpm;
     guard.follow_font = follow_font;
     guard.fit = fit.to_owned();
     guard.reading_mode = reading_mode.to_owned();
@@ -1755,8 +1800,8 @@ mod tests {
 
     use super::page_drawer::{Drawn, PageDrawer};
     use super::{
-        land_on, place_drawn, refresh_folder_listing, shown_page, visible_cover_ids, AppModel,
-        Direction, LocalView, OpenState,
+        hides_the_reader, land_on, place_drawn, refresh_folder_listing, shown_page,
+        visible_cover_ids, window_event, AppModel, Direction, LocalView, OpenState,
     };
     use crate::catalogue::Catalogue;
     use crate::folder_tree::FolderTree;
@@ -1874,6 +1919,7 @@ mod tests {
             picture: Some(Arc::from("old")),
             drawer,
             epoch,
+            rsvp: None,
         });
         model
     }
@@ -1908,6 +1954,12 @@ mod tests {
 
     fn url(text: &str) -> Drawn {
         Ok(Arc::from(text))
+    }
+
+    #[test]
+    fn suspension_hides_the_reader() {
+        assert!(hides_the_reader(&window_event::Event::<()>::Suspended));
+        assert!(!hides_the_reader(&window_event::Event::<()>::Resumed));
     }
 
     #[test]

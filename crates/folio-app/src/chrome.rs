@@ -50,7 +50,7 @@ mod tests {
         &rest[..end]
     }
 
-    const UI_SOURCES: [(&str, &str); 8] = [
+    const UI_SOURCES: [(&str, &str); 9] = [
         ("ui/mod.rs", include_str!("ui/mod.rs")),
         ("ui/library.rs", include_str!("ui/library.rs")),
         ("ui/places.rs", include_str!("ui/places.rs")),
@@ -59,9 +59,10 @@ mod tests {
         ("ui/icons.rs", include_str!("ui/icons.rs")),
         ("ui/folders.rs", include_str!("ui/folders.rs")),
         ("ui/folder_view.rs", include_str!("ui/folder_view.rs")),
+        ("ui/rsvp.rs", include_str!("ui/rsvp.rs")),
     ];
 
-    const COMPONENT_CLASSES: [&str; 63] = [
+    const COMPONENT_CLASSES: [&str; 72] = [
         "f-app",
         "f-h1",
         "f-h2",
@@ -125,9 +126,18 @@ mod tests {
         "f-list__buttons",
         "f-detail-head",
         "f-stack",
+        "f-rsvp",
+        "f-rsvp__stage",
+        "f-rsvp__guide",
+        "f-rsvp__word",
+        "f-rsvp__before",
+        "f-rsvp__pivot",
+        "f-rsvp__after",
+        "f-rsvp__whole",
+        "f-rsvp__context",
     ];
 
-    const MENU_AND_NAV_CLASSES: [&str; 12] = [
+    const MENU_AND_NAV_CLASSES: [&str; 13] = [
         "f-nav",
         "f-tab",
         "f-tab__icon",
@@ -140,6 +150,7 @@ mod tests {
         "f-menu__group",
         "f-menu__label",
         "f-menu__buttons",
+        "f-menu__note",
     ];
 
     fn css_has_class(name: &str) -> bool {
@@ -338,6 +349,11 @@ mod tests {
     #[test]
     fn folder_view_rs_has_no_colour_literals() {
         assert_no_colours("ui/folder_view.rs");
+    }
+
+    #[test]
+    fn rsvp_rs_has_no_colour_literals() {
+        assert_no_colours("ui/rsvp.rs");
     }
 
     #[test]

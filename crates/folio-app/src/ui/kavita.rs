@@ -958,6 +958,12 @@ pub(super) fn reader_menu(
     let align = model.read().align.clone();
     let zoom = model.read().zoom;
     let paper = model.read().paper.clone();
+    let speed = model
+        .read()
+        .open
+        .as_ref()
+        .is_some_and(|open| crate::rsvp::text_ahead(&open.book, open.index));
+    let note = model.read().rsvp_note.clone();
     let theme = theme_attr(&paper);
     rsx! {
         div {
@@ -1029,6 +1035,12 @@ pub(super) fn reader_menu(
                     div {
                         class: "f-menu__buttons",
                         button { class: "f-btn", onclick: move |_| bookmark(model), "Bookmark" }
+                        if speed {
+                            button { class: "f-btn", onclick: move |_| super::rsvp::start_rsvp(model), "Speed read" }
+                        }
+                    }
+                    if !note.is_empty() {
+                        p { class: "f-menu__note", "{note}" }
                     }
                 }
             }
