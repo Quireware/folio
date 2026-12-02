@@ -13,6 +13,11 @@ use crate::reader::SourceReader;
 use crate::sidecar::comic_info_series;
 use crate::{Comic, Page};
 
+const MAX_ARCHIVE_ENTRIES: usize = 10_000;
+const MAX_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_RAR_DICTIONARY_BYTES: u64 = 256 * 1024 * 1024;
+
 /// One zip entry already copied into memory.
 pub(crate) struct ZipEntry {
     pub(crate) name: String,
@@ -23,7 +28,11 @@ pub(crate) struct ZipEntry {
 pub(crate) fn zip_files(source: &mut dyn SeekableSource) -> Result<Vec<ZipEntry>, FormatError> {
     let reader = SourceReader::new(source)?;
     let mut archive = ZipArchive::new(reader).map_err(zip_error)?;
+    if archive.len() > MAX_ARCHIVE_ENTRIES {
+        return Err(FormatError::Invalid { kind: "zip" });
+    }
     let mut entries = Vec::new();
+    let mut total_bytes = 0u64;
     for index in 0..archive.len() {
         let mut file = archive.by_index(index).map_err(zip_error)?;
         if file.enclosed_name().is_none() {
@@ -36,8 +45,10 @@ pub(crate) fn zip_files(source: &mut dyn SeekableSource) -> Result<Vec<ZipEntry>
         if name.ends_with('/') {
             continue;
         }
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
+        let remaining = MAX_ARCHIVE_BYTES.saturating_sub(total_bytes);
+        let bytes = read_bounded(&mut file, remaining, "zip")?;
+        let added = u64::try_from(bytes.len()).map_err(|_| FormatError::Invalid { kind: "zip" })?;
+        total_bytes = total_bytes.saturating_add(added);
         entries.push(ZipEntry { name, bytes });
     }
     Ok(entries)
@@ -81,7 +92,11 @@ pub fn open_cbr(
         tracing::debug!(%error, "rar rejected");
         FormatError::Invalid { kind: "cbr" }
     })?;
+    if archive.entries().len() > MAX_ARCHIVE_ENTRIES {
+        return Err(FormatError::Invalid { kind: "cbr" });
+    }
     let mut found = Vec::new();
+    let mut total_bytes = 0u64;
     for entry in archive.entries() {
         if entry.kind != EntryKind::File {
             continue;
@@ -93,10 +108,22 @@ pub fn open_cbr(
         if entry_escapes(&name) {
             return Err(FormatError::PathEscape);
         }
+        let remaining = MAX_ARCHIVE_BYTES.saturating_sub(total_bytes);
+        let limit = MAX_ENTRY_BYTES.min(remaining);
+        if entry.dictionary_size > MAX_RAR_DICTIONARY_BYTES
+            || (!entry.size_unknown && entry.unpacked_size > limit)
+        {
+            return Err(FormatError::Invalid { kind: "cbr" });
+        }
         let data = archive.extract(entry).map_err(|error| {
             tracing::debug!(%error, "rar entry rejected");
             FormatError::Invalid { kind: "cbr" }
         })?;
+        let added = u64::try_from(data.len()).map_err(|_| FormatError::Invalid { kind: "cbr" })?;
+        if added > limit {
+            return Err(FormatError::Invalid { kind: "cbr" });
+        }
+        total_bytes = total_bytes.saturating_add(added);
         found.push((name, data));
     }
     Ok(assemble(found, sidecar_cover))
@@ -115,24 +142,36 @@ pub fn open_cb7(
     let mut archive = ArchiveReader::new(reader, Password::empty()).map_err(sevenz_error)?;
     let mut found = Vec::new();
     let mut failure = None;
+    let mut seen_entries = 0usize;
+    let mut total_bytes = 0u64;
     archive
         .for_each_entries(|entry, data| {
-            let mut bytes = Vec::new();
-            match data.read_to_end(&mut bytes) {
-                Ok(_) => {
-                    if failure.is_none() && !entry.is_directory() {
-                        let name = normalize_name(entry.name());
-                        if entry_escapes(&name) {
-                            failure = Some(FormatError::PathEscape);
-                        } else {
-                            // to_owned: the 7z entry name is only borrowed for this callback
-                            found.push((name, bytes));
-                        }
-                    }
+            if failure.is_some() {
+                return Ok(false);
+            }
+            seen_entries = seen_entries.saturating_add(1);
+            if seen_entries > MAX_ARCHIVE_ENTRIES {
+                failure = Some(FormatError::Invalid { kind: "cb7" });
+                return Ok(false);
+            }
+            if entry.is_directory() {
+                return Ok(true);
+            }
+            let name = normalize_name(entry.name());
+            if entry_escapes(&name) {
+                failure = Some(FormatError::PathEscape);
+                return Ok(false);
+            }
+            let remaining = MAX_ARCHIVE_BYTES.saturating_sub(total_bytes);
+            match read_bounded(data, remaining, "cb7") {
+                Ok(bytes) => {
+                    let added = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+                    total_bytes = total_bytes.saturating_add(added);
+                    found.push((name, bytes));
                     Ok(true)
                 }
                 Err(error) => {
-                    failure = Some(FormatError::Io(error));
+                    failure = Some(error);
                     Ok(false)
                 }
             }
@@ -156,8 +195,14 @@ pub fn open_cbt(
     let reader = SourceReader::new(source)?;
     let mut archive = tar::Archive::new(reader);
     let mut found = Vec::new();
+    let mut seen_entries = 0usize;
+    let mut total_bytes = 0u64;
     let entries = archive.entries().map_err(tar_error)?;
     for entry in entries {
+        seen_entries = seen_entries.saturating_add(1);
+        if seen_entries > MAX_ARCHIVE_ENTRIES {
+            return Err(FormatError::Invalid { kind: "cbt" });
+        }
         let mut entry = entry.map_err(tar_error)?;
         let name = tar_name(&entry)?;
         if entry_escapes(&name) || name.split(['/', '\\']).any(|part| part == "..") {
@@ -166,8 +211,10 @@ pub fn open_cbt(
         if name.ends_with('/') {
             continue;
         }
-        let mut bytes = Vec::new();
-        entry.read_to_end(&mut bytes)?;
+        let remaining = MAX_ARCHIVE_BYTES.saturating_sub(total_bytes);
+        let bytes = read_bounded(&mut entry, remaining, "cbt")?;
+        let added = u64::try_from(bytes.len()).map_err(|_| FormatError::Invalid { kind: "cbt" })?;
+        total_bytes = total_bytes.saturating_add(added);
         found.push((name, bytes));
     }
     Ok(assemble(found, sidecar_cover))
@@ -203,15 +250,40 @@ fn assemble(entries: Vec<(String, Vec<u8>)>, sidecar_cover: Option<&[u8]>) -> Co
     }
 }
 
-fn read_source(
+fn read_bounded(
+    reader: &mut dyn Read,
+    remaining: u64,
+    kind: &'static str,
+) -> Result<Vec<u8>, FormatError> {
+    let cap = MAX_ENTRY_BYTES.min(remaining);
+    let cap_usize = usize::try_from(cap).map_err(|_| FormatError::Invalid { kind })?;
+    let mut bytes = Vec::new();
+    reader.take(cap.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() > cap_usize {
+        return Err(FormatError::Invalid { kind });
+    }
+    Ok(bytes)
+}
+
+pub(crate) fn read_source(
     source: &mut dyn SeekableSource,
     kind: &'static str,
 ) -> Result<Vec<u8>, FormatError> {
-    let len = usize::try_from(source.len()?).map_err(|_| FormatError::Invalid { kind })?;
-    let mut bytes = vec![0u8; len];
-    let read = source.read_at(0, &mut bytes)?;
-    if read != bytes.len() {
+    let total = source.len()?;
+    if total > MAX_ARCHIVE_BYTES {
         return Err(FormatError::Invalid { kind });
+    }
+    let len = usize::try_from(total).map_err(|_| FormatError::Invalid { kind })?;
+    let mut bytes = vec![0u8; len];
+    let mut offset = 0usize;
+    while offset < len {
+        let pos = u64::try_from(offset).map_err(|_| FormatError::Invalid { kind })?;
+        match source.read_at(pos, &mut bytes[offset..]) {
+            Ok(0) => return Err(FormatError::Invalid { kind }),
+            Ok(read) => offset = offset.saturating_add(read),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(FormatError::Io(error)),
+        }
     }
     Ok(bytes)
 }

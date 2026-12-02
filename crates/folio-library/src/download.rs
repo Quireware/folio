@@ -3,8 +3,8 @@
 //! There is no Android service type in this module.
 
 use std::fs;
-use std::io::Error as IoError;
-use std::path::Path;
+use std::io::{Error as IoError, ErrorKind};
+use std::path::{Component, Path};
 
 use folio_formats::file_extension;
 use folio_storage::{
@@ -12,6 +12,7 @@ use folio_storage::{
     StorageError,
 };
 use thiserror::Error;
+use url::{Host, Url};
 
 /// Why a download did not run.
 #[derive(Debug, Error)]
@@ -39,6 +40,12 @@ pub enum DownloadError {
 ///
 /// Returns an error when the URL is empty, not loopback, or already queued.
 pub fn enqueue(db: &Database, id: &str, url: &str) -> Result<(), DownloadError> {
+    if !safe_download_id(id) {
+        return Err(DownloadError::Io(IoError::new(
+            ErrorKind::InvalidInput,
+            "download id must be a single path segment",
+        )));
+    }
     if !loopback(url) {
         return Err(DownloadError::Host);
     }
@@ -101,40 +108,93 @@ fn fetch_one<F>(
 where
     F: FnMut(&str) -> Result<Vec<u8>, IoError>,
 {
+    if !safe_download_id(&row.id) {
+        return Err(DownloadError::Io(IoError::new(
+            ErrorKind::InvalidInput,
+            "download id must be a single path segment",
+        )));
+    }
+    if !loopback(&row.url) {
+        return Err(DownloadError::Host);
+    }
     set_status(db, &row.id, "running")?;
-    let bytes = fetch(&row.url)?;
-    let path = dest.join(&row.id);
-    fs::write(&path, &bytes)?;
-    let file_type = file_extension(&row.url).unwrap_or("bin");
-    db.upsert_item(CatalogItem {
-        // clone: the catalog row owns its ids after the queue row is reused
-        id: row.id.clone(),
-        source: row.url.clone(),
-        label: row.id.clone(),
-        file_type: file_type.to_owned(),
-        size: i64::try_from(bytes.len()).ok(),
-        modified_ms: None,
-        series_guess: String::new(),
-        series: None,
-        title: row.id.clone(),
-        page_count: None,
-        image_child_count: None,
-        fingerprint: String::new(),
-        enriched_fingerprint: None,
-    })?;
-    set_status(db, &row.id, "done")?;
+    let outcome = (|| -> Result<(), DownloadError> {
+        let bytes = fetch(&row.url)?;
+        let path = dest.join(&row.id);
+        let temporary = dest.join(format!("{}.partial", row.id));
+        fs::write(&temporary, &bytes)?;
+        if let Err(error) = fs::rename(&temporary, &path) {
+            if let Err(remove_error) = fs::remove_file(&temporary) {
+                tracing::debug!(%remove_error, "download temporary file stayed behind");
+            }
+            return Err(error.into());
+        }
+        let file_type = file_extension(&row.url).unwrap_or("bin");
+        db.upsert_item(CatalogItem {
+            // clone: the catalog row owns its ids after the queue row is reused
+            id: row.id.clone(),
+            source: row.url.clone(),
+            label: row.id.clone(),
+            file_type: file_type.to_owned(),
+            size: i64::try_from(bytes.len()).ok(),
+            modified_ms: None,
+            series_guess: String::new(),
+            series: None,
+            title: row.id.clone(),
+            page_count: None,
+            image_child_count: None,
+            fingerprint: String::new(),
+            enriched_fingerprint: None,
+        })?;
+        set_status(db, &row.id, "done")?;
+        Ok(())
+    })();
+    if outcome.is_err() {
+        if let Err(reset_error) = set_status(db, &row.id, "queued") {
+            tracing::warn!(%reset_error, id = %row.id, "failed download could not be re-queued");
+        }
+    }
+    outcome
+}
+
+/// Reset any download left in `"running"` back to `"queued"`.
+///
+/// # Errors
+///
+/// Returns an error when the queue cannot be read or updated.
+pub fn recover(db: &Database) -> Result<(), DownloadError> {
+    for row in downloads(db)? {
+        if row.status == "running" {
+            set_status(db, &row.id, "queued")?;
+        }
+    }
     Ok(())
 }
 
+fn safe_download_id(id: &str) -> bool {
+    if id.is_empty() || id == "." || id == ".." || id.contains(['/', '\\', ':', '\0']) {
+        return false;
+    }
+    let mut components = Path::new(id).components();
+    matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
+}
+
 fn loopback(url: &str) -> bool {
-    let Some(rest) = url
-        .strip_prefix("http://")
-        .or_else(|| url.strip_prefix("https://"))
-    else {
+    let Ok(parsed) = Url::parse(url) else {
         return false;
     };
-    let host = rest.split(['/', ':']).next().unwrap_or("");
-    host == "127.0.0.1" || host == "localhost"
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    match parsed.host() {
+        Some(Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
 }
 
 #[cfg(test)]
@@ -179,5 +239,43 @@ mod tests {
                 .status,
             "done"
         );
+    }
+
+    #[test]
+    fn loopback_rejects_userinfo_bypass_and_traversal_ids_and_recovers_failed_runs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("folio.sqlite");
+        let dest = dir.path().join("books");
+        let db = Database::open(&path).expect("open");
+
+        for bad in [
+            "http://127.0.0.1:x@evil.example/book.epub",
+            "http://localhost@evil.example/book.epub",
+            "http://127.0.0.1@evil.example/book.epub",
+            "https://example.com/book.epub",
+        ] {
+            assert!(
+                matches!(enqueue(&db, "u", bad), Err(super::DownloadError::Host)),
+                "accepted {bad}"
+            );
+        }
+        assert!(enqueue(&db, "../escape", "http://127.0.0.1:9/a.epub").is_err());
+        assert!(enqueue(&db, "/tmp/escape", "http://127.0.0.1:9/b.epub").is_err());
+
+        enqueue(&db, "retry", "http://127.0.0.1:9/retry.epub").expect("enqueue");
+        let mut attempts = 0usize;
+        let first = run(&db, &dest, true, true, |_| {
+            attempts += 1;
+            if attempts == 1 {
+                Err(std::io::Error::other("transient"))
+            } else {
+                Ok(b"ok-bytes".to_vec())
+            }
+        });
+        assert!(first.is_err());
+        assert_eq!(downloads(&db).expect("rows")[0].status, "queued");
+        run(&db, &dest, true, true, |_| Ok(b"ok-bytes".to_vec())).expect("second succeeds");
+        assert_eq!(downloads(&db).expect("rows")[0].status, "done");
+        assert_eq!(fs::read(dest.join("retry")).expect("file"), b"ok-bytes");
     }
 }

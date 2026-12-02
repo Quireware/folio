@@ -13,6 +13,7 @@ use folio_formats::{
 };
 use folio_platform::{list_directory, ListedPath};
 use folio_storage::{CatalogItem, Database, StorageError};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 /// How far a scan runs.
@@ -82,6 +83,9 @@ pub struct ScanOutcome {
     pub opened: Vec<String>,
     /// How many times pass 1 sniffed a header. Known extensions do not sniff.
     pub sniffs: u32,
+    /// Ids of the publications this call listed and stored. A caller that passes
+    /// `complete: false` retires missing rows itself from this set.
+    pub seen: BTreeSet<String>,
 }
 
 /// Why a scan stopped.
@@ -195,11 +199,28 @@ pub fn scan_listing(
     sniff: &mut dyn FnMut(&str) -> Option<Vec<u8>>,
     open: &mut dyn FnMut(&str, FileType) -> Result<ParsedPublication, ScanError>,
 ) -> Result<ScanOutcome, ScanError> {
+    scan_listing_reporting(db, request, sniff, open, &mut |_, _| {})
+}
+
+/// [`scan_listing`], calling `progress(done, total)` after each identity row is stored, so a
+/// long scan can report how far it has gone.
+///
+/// # Errors
+///
+/// Returns an error when a catalog write fails or a cover cannot be stored.
+pub fn scan_listing_reporting(
+    db: &Database,
+    request: &ScanRequest<'_>,
+    sniff: &mut dyn FnMut(&str) -> Option<Vec<u8>>,
+    open: &mut dyn FnMut(&str, FileType) -> Result<ParsedPublication, ScanError>,
+    progress: &mut dyn FnMut(usize, usize),
+) -> Result<ScanOutcome, ScanError> {
     if request.cancel.load(Ordering::SeqCst) {
         return Ok(ScanOutcome {
             rows: db.catalog()?,
             opened: Vec::new(),
             sniffs: 0,
+            seen: BTreeSet::new(),
         });
     }
     let mut sniffs = 0u32;
@@ -217,16 +238,18 @@ pub fn scan_listing(
         })
         .collect::<BTreeMap<_, _>>();
     let mut seen = BTreeSet::new();
-    for publication in &pubs {
+    for (index, publication) in pubs.iter().enumerate() {
         if request.cancel.load(Ordering::SeqCst) {
             return Ok(ScanOutcome {
                 rows: db.catalog()?,
                 opened: Vec::new(),
                 sniffs,
+                seen,
             });
         }
         db.upsert_item(identity_item(publication, previous.get(&publication.id)))?;
         seen.insert(publication.id.clone());
+        progress(index.saturating_add(1), pubs.len());
     }
     if request.complete && !request.cancel.load(Ordering::SeqCst) {
         for item in db.catalog()? {
@@ -240,6 +263,7 @@ pub fn scan_listing(
             rows: db.catalog()?,
             opened: Vec::new(),
             sniffs,
+            seen,
         });
     }
     let mut opened = Vec::new();
@@ -274,6 +298,7 @@ pub fn scan_listing(
         rows: db.catalog()?,
         opened,
         sniffs,
+        seen,
     })
 }
 
@@ -302,8 +327,20 @@ pub fn open_listed(
     }
 }
 
-/// Cover file for `id` inside `dir`.
+/// Cover file name for `id`: the SHA-256 digest of the id in lowercase hexadecimal followed by
+/// `.cover`, so that the name is 70 bytes long whatever the length of the id.
+pub fn cover_file_name(id: &str) -> String {
+    format!("{}.cover", hex(&Sha256::digest(id.as_bytes())))
+}
+
+/// Cover file for `id` inside `dir`, named by [`cover_file_name`].
 pub fn cover_cache_path(dir: &Path, id: &str) -> PathBuf {
+    dir.join(cover_file_name(id))
+}
+
+/// Cover file name used before digest names: the bytes of `id` in hex. Only the first-run
+/// migration to absolute book ids reads it.
+pub fn legacy_cover_cache_path(dir: &Path, id: &str) -> PathBuf {
     dir.join(format!("{}.cover", hex(id.as_bytes())))
 }
 
@@ -639,9 +676,10 @@ fn open_folder(root: &Path, relative: &str) -> Result<ParsedPublication, ScanErr
             bytes: data.as_slice(),
         })
         .collect::<Vec<_>>();
-    let cover = read_child(&dir, "cover.jpg")?.or(read_child(&dir, "cover.png")?);
+    let cover =
+        read_child(root, relative, "cover.jpg")?.or(read_child(root, relative, "cover.png")?);
     let comic = open_image_folder(&entries, cover.as_deref())?;
-    let series = read_child(&dir, "ComicInfo.xml")?
+    let series = read_child(root, relative, "ComicInfo.xml")?
         .and_then(|data| String::from_utf8(data).ok())
         .and_then(|text| comic_info_series(&text));
     Ok(ParsedPublication {
@@ -652,12 +690,18 @@ fn open_folder(root: &Path, relative: &str) -> Result<ParsedPublication, ScanErr
     })
 }
 
-fn read_child(dir: &Path, name: &str) -> Result<Option<Vec<u8>>, ScanError> {
-    let path = dir.join(name);
-    if !path.is_file() {
+fn read_child(root: &Path, relative: &str, name: &str) -> Result<Option<Vec<u8>>, ScanError> {
+    let joined = format!("{relative}/{name}");
+    let path = rooted(root, &joined)?;
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
         return Ok(None);
     }
-    Ok(Some(fs::read(path)?))
+    Ok(Some(fs::read(contained(root, &joined)?)?))
 }
 
 fn read_sibling(root: &Path, relative: &str, name: &str) -> Result<Option<Vec<u8>>, ScanError> {
@@ -668,7 +712,12 @@ fn read_sibling(root: &Path, relative: &str, name: &str) -> Result<Option<Vec<u8
         format!("{parent}/{name}")
     };
     let path = rooted(root, &joined)?;
-    if !path.is_file() {
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
         return Ok(None);
     }
     Ok(Some(fs::read(contained(root, &joined)?)?))
@@ -685,7 +734,12 @@ fn write_cover(dir: &Path, id: &str, bytes: &[u8]) -> Result<(), ScanError> {
 
 fn read_prefix(root: &Path, relative: &str) -> Option<Vec<u8>> {
     let path = rooted(root, relative).ok()?;
-    let mut file = File::open(path).ok()?;
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return None;
+    }
+    let canon = contained(root, relative).ok()?;
+    let mut file = File::open(canon).ok()?;
     let mut buf = [0u8; 262];
     let read = file.read(&mut buf).ok()?;
     Some(buf[..read].to_vec())

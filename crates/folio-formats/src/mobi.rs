@@ -216,13 +216,7 @@ fn read_u32(bytes: &[u8], at: usize) -> Result<u32, FormatError> {
 }
 
 fn read_source(source: &mut dyn SeekableSource) -> Result<Vec<u8>, FormatError> {
-    let len = usize::try_from(source.len()?).map_err(|_| invalid())?;
-    let mut bytes = vec![0u8; len];
-    let read = source.read_at(0, &mut bytes)?;
-    if read != bytes.len() {
-        return Err(invalid());
-    }
-    Ok(bytes)
+    crate::archive::read_source(source, "mobi")
 }
 
 fn invalid() -> FormatError {
@@ -278,6 +272,43 @@ mod tests {
         let mut source = SliceSource::new(&bytes);
         let error = open_mobi(&mut source).expect_err("encrypted");
         assert!(matches!(error, crate::FormatError::Drm));
+    }
+
+    #[test]
+    fn chunked_short_reads_open_mobi() {
+        struct ChunkedSource<'a> {
+            bytes: &'a [u8],
+            chunk: usize,
+        }
+        impl folio_core::SeekableSource for ChunkedSource<'_> {
+            fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+                let start = usize::try_from(offset).map_err(|error| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, error)
+                })?;
+                if start > self.bytes.len() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "past end",
+                    ));
+                }
+                let available = &self.bytes[start..];
+                let count = buf.len().min(available.len()).min(self.chunk);
+                buf[..count].copy_from_slice(&available[..count]);
+                Ok(count)
+            }
+            fn len(&self) -> std::io::Result<u64> {
+                u64::try_from(self.bytes.len())
+                    .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))
+            }
+        }
+        let bytes = sample_mobi("Chunked", "Hello short reads");
+        let mut source = ChunkedSource {
+            bytes: &bytes,
+            chunk: 7,
+        };
+        let book = open_mobi(&mut source).expect("chunked mobi");
+        assert_eq!(book.title, "Chunked");
+        assert_eq!(book.text, "Hello short reads");
     }
 
     fn sample_mobi(title: &str, text: &str) -> Vec<u8> {

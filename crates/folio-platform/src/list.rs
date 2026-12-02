@@ -23,3 +23,12 @@ pub struct CursorListing {
     /// `false` when the cursor was still loading or the walk was cancelled.
     pub complete: bool,
 }
+
+/// A walk that carried on past subdirectories it could not read.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PartialListing {
+    /// Every file and directory that could be read, as `list_directory` returns them.
+    pub entries: Vec<ListedPath>,
+    /// Subdirectories, relative to the root and using `/`, whose contents could not be read.
+    pub unreadable: Vec<String>,
+}

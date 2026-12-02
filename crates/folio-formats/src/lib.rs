@@ -24,6 +24,7 @@ pub use error::FormatError;
 pub use html::{sanitize_chapter_html, sanitize_kavita_html};
 pub use images::{open_image_folder, ImageEntry};
 pub use mobi::{open_mobi, MobiBook};
+pub use names::natural_cmp;
 pub use pdf::{bind_pdfium, bound_pdfium, open_pdf, PdfBook, PdfRenderer, PDF_RENDER_DPI};
 pub use pdf_pages::{pdf_page_count, render_pdf_png, render_pdf_png_scaled};
 pub use sidecar::comic_info_series;

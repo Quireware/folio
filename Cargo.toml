@@ -12,7 +12,71 @@ members = [
     "crates/folio-storage",
     "crates/folio-sync",
 ]
-exclude = ["spike"]
+exclude = ["spike", "vendor"]
+
+# hayro with a clamp on tiling-pattern tiles; see vendor/hayro/PATCHED.md.
+[patch.crates-io]
+hayro = { path = "vendor/hayro" }
+
+# Third-party crates are optimised even in dev builds: unoptimised hayro takes about seven
+# seconds to draw one PDF page on a Boox, against under 300 ms when optimised. Workspace crates
+# keep the dev settings, so they rebuild quickly and stay debuggable.
+#
+# The crates that draw PDF pages also run without debug assertions and overflow checks, which
+# made a page draw three times as slowly on the Boox (338-349 ms, against 104-121 ms). They are
+# the crates in `cargo tree -p hayro -e normal` that run in the app, except `log`, whose maximum
+# log level depends on debug assertions. Every other crate keeps both checks: Dioxus and Wry,
+# for two, enable WebView debugging only with debug assertions on.
+[profile.dev.package]
+"*" = { opt-level = 3 }
+adler2 = { debug-assertions = false, overflow-checks = false }
+allocator-api2 = { debug-assertions = false, overflow-checks = false }
+arrayvec = { debug-assertions = false, overflow-checks = false }
+bitflags = { debug-assertions = false, overflow-checks = false }
+bytemuck = { debug-assertions = false, overflow-checks = false }
+byteorder-lite = { debug-assertions = false, overflow-checks = false }
+color = { debug-assertions = false, overflow-checks = false }
+crc32fast = { debug-assertions = false, overflow-checks = false }
+equivalent = { debug-assertions = false, overflow-checks = false }
+fast_image_resize = { debug-assertions = false, overflow-checks = false }
+fastrand = { debug-assertions = false, overflow-checks = false }
+fdeflate = { debug-assertions = false, overflow-checks = false }
+fearless_simd = { debug-assertions = false, overflow-checks = false }
+flate2 = { debug-assertions = false, overflow-checks = false }
+foldhash = { debug-assertions = false, overflow-checks = false }
+font-types = { debug-assertions = false, overflow-checks = false }
+hashbrown = { debug-assertions = false, overflow-checks = false }
+hayro = { debug-assertions = false, overflow-checks = false }
+hayro-ccitt = { debug-assertions = false, overflow-checks = false }
+hayro-font = { debug-assertions = false, overflow-checks = false }
+hayro-interpret = { debug-assertions = false, overflow-checks = false }
+hayro-jbig2 = { debug-assertions = false, overflow-checks = false }
+hayro-jpeg2000 = { debug-assertions = false, overflow-checks = false }
+hayro-syntax = { debug-assertions = false, overflow-checks = false }
+image = { debug-assertions = false, overflow-checks = false }
+kurbo = { debug-assertions = false, overflow-checks = false }
+linebender_resource_handle = { debug-assertions = false, overflow-checks = false }
+miniz_oxide = { debug-assertions = false, overflow-checks = false }
+moxcms = { debug-assertions = false, overflow-checks = false }
+num-traits = { debug-assertions = false, overflow-checks = false }
+peniko = { debug-assertions = false, overflow-checks = false }
+phf = { debug-assertions = false, overflow-checks = false }
+phf_shared = { debug-assertions = false, overflow-checks = false }
+pxfm = { debug-assertions = false, overflow-checks = false }
+read-fonts = { debug-assertions = false, overflow-checks = false }
+rustc-hash = { debug-assertions = false, overflow-checks = false }
+simd-adler32 = { debug-assertions = false, overflow-checks = false }
+siphasher = { debug-assertions = false, overflow-checks = false }
+skrifa = { debug-assertions = false, overflow-checks = false }
+smallvec = { debug-assertions = false, overflow-checks = false }
+stable_deref_trait = { debug-assertions = false, overflow-checks = false }
+vello_common = { debug-assertions = false, overflow-checks = false }
+vello_cpu = { debug-assertions = false, overflow-checks = false }
+yoke = { debug-assertions = false, overflow-checks = false }
+zerofrom = { debug-assertions = false, overflow-checks = false }
+zlib-rs = { debug-assertions = false, overflow-checks = false }
+zune-core = { debug-assertions = false, overflow-checks = false }
+zune-jpeg = { debug-assertions = false, overflow-checks = false }
 
 [workspace.package]
 edition = "2021"

@@ -66,15 +66,6 @@ pub fn chrome_labels() -> &'static [(&'static str, &'static str)] {
     ]
 }
 
-/// One home shelf.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Shelf {
-    /// Shelf name.
-    pub name: &'static str,
-    /// Book ids, newest first where that applies.
-    pub book_ids: Vec<String>,
-}
-
 /// A progress row the shelves read. This is not a History tab.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShelfProgress {
@@ -118,36 +109,20 @@ pub fn progress_line(
     })
 }
 
-/// Continue Reading, Recently Read, then the catalog.
-pub fn home_shelves(progress: &[ShelfProgress], catalog: &[String]) -> Vec<Shelf> {
-    let mut ordered = progress.to_vec();
-    ordered.sort_by(|left, right| {
+/// Unfinished progress rows for the Continue reading row, newest first, ties broken by book id.
+pub fn continue_reading(progress: &[ShelfProgress]) -> Vec<ShelfProgress> {
+    let mut rows = progress
+        .iter()
+        .filter(|row| !row.complete)
+        .cloned()
+        .collect::<Vec<_>>();
+    rows.sort_by(|left, right| {
         right
             .updated_at
             .cmp(&left.updated_at)
             .then_with(|| left.book_id.cmp(&right.book_id))
     });
-    let continue_reading = ordered
-        .iter()
-        .filter(|row| !row.complete)
-        .map(|row| row.book_id.clone())
-        .collect();
-    let recently_read = ordered.iter().map(|row| row.book_id.clone()).collect();
-    vec![
-        Shelf {
-            name: "continue-reading",
-            book_ids: continue_reading,
-        },
-        Shelf {
-            name: "recently-read",
-            book_ids: recently_read,
-        },
-        Shelf {
-            name: "catalog",
-            // clone: the shelf owns its ids
-            book_ids: catalog.to_vec(),
-        },
-    ]
+    rows
 }
 
 /// A library row search can see.
@@ -181,8 +156,8 @@ pub fn search_local<'a>(rows: &'a [SearchRow], query: &str) -> Vec<&'a str> {
 #[cfg(test)]
 mod tests {
     use super::{
-        chrome_labels, home_shelves, item_actions, progress_line, route_name, routes, search_local,
-        touch_target_ok, wide_layout, ProgressLine, Route, SearchRow, ShelfProgress,
+        chrome_labels, continue_reading, item_actions, progress_line, route_name, routes,
+        search_local, touch_target_ok, wide_layout, ProgressLine, Route, SearchRow, ShelfProgress,
     };
 
     #[test]
@@ -204,33 +179,6 @@ mod tests {
         assert!(!wide_layout(599));
         assert!(wide_layout(600));
         assert_eq!(chrome_labels().len(), 5);
-
-        let progress = [
-            ShelfProgress {
-                book_id: "old".to_owned(),
-                page: None,
-                updated_at: 1,
-                complete: false,
-            },
-            ShelfProgress {
-                book_id: "done".to_owned(),
-                page: None,
-                updated_at: 3,
-                complete: true,
-            },
-            ShelfProgress {
-                book_id: "new".to_owned(),
-                page: None,
-                updated_at: 2,
-                complete: false,
-            },
-        ];
-        let shelves = home_shelves(&progress, &["old".to_owned(), "new".to_owned()]);
-        assert_eq!(shelves[0].name, "continue-reading");
-        assert_eq!(shelves[0].book_ids, ["new", "old"]);
-        assert_eq!(shelves[1].name, "recently-read");
-        assert_eq!(shelves[1].book_ids, ["done", "new", "old"]);
-        assert_eq!(shelves[2].book_ids, ["old", "new"]);
 
         let rows = [
             SearchRow {
@@ -279,5 +227,37 @@ mod tests {
         assert_eq!(progress_line("epub", Some(2), None), None);
         assert_eq!(progress_line("epub", None, Some(24)), None);
         assert_eq!(progress_line("pdf", Some(0), Some(0)), None);
+    }
+
+    #[test]
+    fn continue_reading_lists_unfinished_books_newest_first() {
+        let row = |book_id: &str, updated_at: i64, complete: bool| ShelfProgress {
+            book_id: book_id.to_owned(),
+            updated_at,
+            complete,
+            page: Some(updated_at),
+        };
+        let mut progress = vec![
+            row("old", 1, false),
+            row("done", 3, true),
+            row("new", 2, false),
+            row("tie-b", 5, false),
+            row("tie-a", 5, false),
+        ];
+        for index in 0..200 {
+            progress.push(row(&format!("unfinished-{index:03}"), 0, false));
+        }
+
+        let rows = continue_reading(&progress);
+
+        let ids = rows
+            .iter()
+            .map(|row| row.book_id.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(ids[..4].to_vec(), vec!["tie-a", "tie-b", "new", "old"]);
+        assert_eq!(ids.len(), 204);
+        assert_eq!(ids[4], "unfinished-000");
+        assert!(!ids.contains(&"done".to_owned()));
+        assert_eq!(rows[2].page, Some(2));
     }
 }

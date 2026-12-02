@@ -10,6 +10,7 @@ default = []
 cbr = []
 
 [dependencies]
+ammonia = "4"
 folio-core = { path = "../folio-core" }
 hayro = { version = "0.5.0", features = ["embed-fonts"] }
 pdfium-render = { version = "0.9.5", default-features = false, features = ["image_latest", "pdfium_7763", "thread_safe"] }

@@ -1,264 +1,159 @@
-//! Chapter HTML is kept as text with scripts, styles, and remote schemes removed.
+//! Chapter HTML sanitization built on an HTML5 allowlist parser (`ammonia`).
 
-/// Drop `<script>` and `<style>` elements, then `http://` and `https://`.
-///
-/// The result contains neither `<script` nor `http`, ASCII case-insensitively,
-/// for input whose only `http` sequences were those schemes or lived inside
-/// the removed elements.
+use std::borrow::Cow;
+use std::collections::HashSet;
+use std::sync::LazyLock;
+
+use ammonia::Builder;
+
+const STRIPPED_CONTENT_TAGS: [&str; 6] = ["form", "iframe", "object", "embed", "svg", "math"];
+
+const ALLOWED_IMAGE_DATA_PREFIXES: [&str; 4] = [
+    "data:image/jpeg;base64,",
+    "data:image/png;base64,",
+    "data:image/gif;base64,",
+    "data:image/webp;base64,",
+];
+
+static CHAPTER_SANITIZER: LazyLock<Builder<'static>> = LazyLock::new(|| {
+    let mut builder = Builder::default();
+    builder
+        .add_clean_content_tags(STRIPPED_CONTENT_TAGS)
+        .url_schemes(HashSet::new())
+        .attribute_filter(|_tag, attr, value| {
+            if is_url_attribute(attr) && is_protocol_relative(value) {
+                return None;
+            }
+            Some(Cow::Borrowed(value))
+        });
+    builder
+});
+
+static KAVITA_SANITIZER: LazyLock<Builder<'static>> = LazyLock::new(|| {
+    let mut builder = Builder::default();
+    builder
+        .add_clean_content_tags(STRIPPED_CONTENT_TAGS)
+        .url_schemes(HashSet::from(["http", "https", "data"]))
+        .attribute_filter(|tag, attr, value| {
+            if !is_url_attribute(attr) {
+                return Some(Cow::Borrowed(value));
+            }
+            let trimmed = trim_url_control(value);
+            if is_protocol_relative(trimmed) {
+                return None;
+            }
+            if starts_with_ignore_ascii_case(trimmed, "data:") {
+                if tag == "img" && attr == "src" && is_safe_raster_data_url(trimmed) {
+                    return Some(Cow::Borrowed(value));
+                }
+                return None;
+            }
+            Some(Cow::Borrowed(value))
+        });
+    builder
+});
+
+/// Drop unsafe elements, attributes, and remote schemes from chapter HTML.
 pub(crate) fn strip_chapter_html(input: &str) -> String {
-    finish(drop_elements(input, &[b"script", b"style"]))
+    sanitize_chapter_html(input)
 }
 
 /// HTML that may be placed in the content frame.
 ///
-/// Scripts, styles, forms, `on*` attributes, and remote `http`/`https` values
-/// are removed. Loopback URLs are added by the server after this returns, so
-/// they are not stripped here.
+/// Only safe structural/text tags and attributes survive; scripts, styles, forms,
+/// active embeds (`iframe`, `svg`, `object`, `embed`, `math`), event handlers, and
+/// remote or scriptable URLs are removed via an HTML5 allowlist parser.
 pub fn sanitize_chapter_html(input: &str) -> String {
-    let dropped = drop_elements(input, &[b"script", b"style", b"form"]);
-    finish(strip_attributes(&dropped, false))
+    CHAPTER_SANITIZER.clean(input).to_string()
 }
 
-/// Kavita page HTML. Scripts and event handlers are removed. Image URLs stay.
+/// Kavita page HTML. Active tags, event handlers, and scriptable URLs are removed.
+/// `http`/`https` URLs and safe raster `data:image/*;base64,` image URLs are allowed.
 pub fn sanitize_kavita_html(input: &str) -> String {
-    let dropped = drop_elements(input, &[b"script", b"style", b"form"]);
-    strip_attributes(&dropped, true)
+    KAVITA_SANITIZER.clean(input).to_string()
 }
 
-fn drop_elements(input: &str, names: &[&[u8]]) -> String {
-    let folded = input.to_ascii_lowercase();
-    debug_assert_eq!(folded.len(), input.len());
-    let raw = input.as_bytes();
-    let folded_bytes = folded.as_bytes();
-    let mut kept = Vec::with_capacity(raw.len());
-    let mut index = 0;
-    while index < raw.len() {
-        let mut skipped = false;
-        for name in names {
-            if element_opens_at(folded_bytes, index, name) {
-                index = skip_element(folded_bytes, index, name);
-                skipped = true;
-                break;
-            }
-        }
-        if skipped {
-            continue;
-        }
-        kept.push(raw[index]);
-        index = index.saturating_add(1);
-    }
-    String::from_utf8(kept)
-        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
+fn is_url_attribute(attr: &str) -> bool {
+    matches!(attr, "src" | "href" | "cite")
 }
 
-fn finish(text: String) -> String {
-    let stripped = without_schemes(text.as_bytes());
-    String::from_utf8(stripped)
-        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
+fn trim_url_control(value: &str) -> &str {
+    value.trim_matches(|ch: char| ch.is_ascii_control() || ch.is_ascii_whitespace())
 }
 
-fn element_opens_at(folded: &[u8], index: usize, name: &[u8]) -> bool {
-    let Some(rest) = folded.get(index..) else {
-        return false;
-    };
-    if rest.first() != Some(&b'<') {
-        return false;
-    }
-    let Some(after) = rest.get(1..) else {
-        return false;
-    };
-    let Some(tail) = after.get(name.len()..) else {
-        return false;
-    };
-    if &after[..name.len()] != name {
-        return false;
-    }
-    matches!(
-        tail.first(),
-        Some(b'/' | b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'\x0c')
-    )
+fn is_protocol_relative(value: &str) -> bool {
+    let trimmed = trim_url_control(value);
+    trimmed.starts_with("//") || trimmed.starts_with("\\\\") || trimmed.starts_with("/\\")
 }
 
-fn skip_element(folded: &[u8], index: usize, name: &[u8]) -> usize {
-    let open_end = find_tag_end(folded, index).unwrap_or(folded.len());
-    let mut marker = Vec::with_capacity(name.len().saturating_add(2));
-    marker.extend_from_slice(b"</");
-    marker.extend_from_slice(name);
-    let Some(relative) = find_bytes(folded.get(open_end..).unwrap_or_default(), &marker) else {
-        return folded.len();
-    };
-    let close_at = open_end.saturating_add(relative);
-    find_tag_end(folded, close_at)
-        .map(|end| end.saturating_add(1))
-        .unwrap_or(folded.len())
+fn starts_with_ignore_ascii_case(value: &str, prefix: &str) -> bool {
+    value
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
 }
 
-fn find_tag_end(bytes: &[u8], from: usize) -> Option<usize> {
-    let mut quoted: Option<u8> = None;
-    for (offset, byte) in bytes.get(from..)?.iter().enumerate() {
-        if let Some(quote) = quoted {
-            if *byte == quote {
-                quoted = None;
-            }
-            continue;
-        }
-        match byte {
-            b'"' | b'\'' => quoted = Some(*byte),
-            b'>' => return from.checked_add(offset),
-            _ => {}
-        }
-    }
-    None
+fn is_safe_raster_data_url(value: &str) -> bool {
+    ALLOWED_IMAGE_DATA_PREFIXES
+        .iter()
+        .any(|prefix| starts_with_ignore_ascii_case(value, prefix))
 }
 
-fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
-}
+#[cfg(test)]
+mod tests {
+    use super::{sanitize_chapter_html, sanitize_kavita_html};
 
-fn strip_attributes(input: &str, allow_remote: bool) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] != b'<' {
-            out.push(bytes[index]);
-            index = index.saturating_add(1);
-            continue;
-        }
-        let Some(end) = find_tag_end(bytes, index) else {
-            out.extend_from_slice(&bytes[index..]);
-            break;
-        };
-        out.extend(clean_tag(&bytes[index..=end], allow_remote));
-        index = end.saturating_add(1);
-    }
-    String::from_utf8(out)
-        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
-}
-
-fn clean_tag(tag: &[u8], allow_remote: bool) -> Vec<u8> {
-    let mut out = Vec::with_capacity(tag.len());
-    let mut index = 0;
-    while index < tag.len() && !tag[index].is_ascii_whitespace() && tag[index] != b'>' {
-        out.push(tag[index]);
-        index = index.saturating_add(1);
-    }
-    while index < tag.len() {
-        while index < tag.len() && tag[index].is_ascii_whitespace() {
-            index = index.saturating_add(1);
-        }
-        if index >= tag.len() || tag[index] == b'>' || tag[index] == b'/' {
-            break;
-        }
-        let name_start = index;
-        while index < tag.len()
-            && tag[index] != b'='
-            && tag[index] != b'>'
-            && tag[index] != b'/'
-            && !tag[index].is_ascii_whitespace()
-        {
-            index = index.saturating_add(1);
-        }
-        let name = &tag[name_start..index];
-        while index < tag.len() && tag[index].is_ascii_whitespace() {
-            index = index.saturating_add(1);
-        }
-        let value = if index < tag.len() && tag[index] == b'=' {
-            index = index.saturating_add(1);
-            while index < tag.len() && tag[index].is_ascii_whitespace() {
-                index = index.saturating_add(1);
-            }
-            read_attribute_value(tag, &mut index)
-        } else {
-            None
-        };
-        if keep_attribute(name, value.as_deref(), allow_remote) {
-            out.push(b' ');
-            out.extend_from_slice(name);
-            if let Some(value) = value {
-                out.push(b'=');
-                out.extend_from_slice(&value);
+    #[test]
+    fn sanitizer_blocks_html5_parser_bypasses() {
+        let payloads = [
+            "<img/onerror=alert(1)>",
+            "<img/src=\"x\"/onerror=alert(1)>",
+            "<img src=\"x\"/onerror=alert(1)>",
+            "<svg/onload=alert(1)>",
+            "<scr<script></script>ipt>alert(1)</script>",
+            "<iframe srcdoc=\"&lt;script&gt;alert(1)&lt;/script&gt;\"></iframe>",
+            "<a href=\"&#x6a;avascript:alert(1)\">click</a>",
+            "<a href=\"java&#x09;script:alert(1)\">click</a>",
+            "<object data=\"javascript:alert(1)\"></object>",
+            "<embed src=\"data:text/html,<script>alert(1)</script>\">",
+            "<img src=\"data:image/svg+xml;base64,PHN2Zy8+\">",
+            "<a href=\"data:text/html;base64,PHNjcmlwdD4=\">x</a>",
+        ];
+        for payload in payloads {
+            for cleaned in [
+                sanitize_chapter_html(payload),
+                sanitize_kavita_html(payload),
+            ] {
+                let folded = cleaned.to_ascii_lowercase();
+                assert!(!folded.contains("onerror"), "{payload} -> {cleaned}");
+                assert!(!folded.contains("onload"), "{payload} -> {cleaned}");
+                assert!(!folded.contains("<script"), "{payload} -> {cleaned}");
+                assert!(!folded.contains("<iframe"), "{payload} -> {cleaned}");
+                assert!(!folded.contains("<svg"), "{payload} -> {cleaned}");
+                assert!(!folded.contains("<object"), "{payload} -> {cleaned}");
+                assert!(!folded.contains("<embed"), "{payload} -> {cleaned}");
+                assert!(!folded.contains("srcdoc"), "{payload} -> {cleaned}");
+                assert!(!folded.contains("javascript:"), "{payload} -> {cleaned}");
+                assert!(!folded.contains("data:"), "{payload} -> {cleaned}");
             }
         }
     }
-    if tag.windows(2).any(|window| window == b"/>") && tag.ends_with(b"/>") {
-        out.extend_from_slice(b"/>");
-    } else if tag.last() == Some(&b'>') {
-        out.push(b'>');
-    }
-    out
-}
 
-fn read_attribute_value(tag: &[u8], index: &mut usize) -> Option<Vec<u8>> {
-    let start = *index;
-    let quote = tag.get(*index).copied();
-    if matches!(quote, Some(b'"' | b'\'')) {
-        *index = index.saturating_add(1);
-        while *index < tag.len() && tag.get(*index) != quote.as_ref() {
-            *index = index.saturating_add(1);
-        }
-        if *index < tag.len() {
-            *index = index.saturating_add(1);
-        }
-        return Some(tag[start..*index].to_vec());
+    #[test]
+    fn chapter_sanitizer_blocks_remote_and_protocol_relative_urls() {
+        let raw = r#"<img src="hthttp://tp://evil.test/a.png"><img src="//evil.test/b.png"><img src="local.png">"#;
+        let cleaned = sanitize_chapter_html(raw);
+        let folded = cleaned.to_ascii_lowercase();
+        assert!(!folded.contains("evil.test"), "{cleaned}");
+        assert!(!folded.contains("http"), "{cleaned}");
+        assert!(cleaned.contains("local.png"), "{cleaned}");
     }
-    while *index < tag.len() && !tag[*index].is_ascii_whitespace() && tag[*index] != b'>' {
-        *index = index.saturating_add(1);
-    }
-    Some(tag[start..*index].to_vec())
-}
 
-fn keep_attribute(name: &[u8], value: Option<&[u8]>, allow_remote: bool) -> bool {
-    if name.is_empty() {
-        return false;
+    #[test]
+    fn kavita_sanitizer_allows_http_and_safe_raster_data_images() {
+        let raw = r#"<p>Hi</p><img src="https://kavita.test/a.jpg"><img src="data:image/png;base64,AAAA"><img src="//evil.test/b.png">"#;
+        let cleaned = sanitize_kavita_html(raw);
+        assert!(cleaned.contains("https://kavita.test/a.jpg"), "{cleaned}");
+        assert!(cleaned.contains("data:image/png;base64,AAAA"), "{cleaned}");
+        assert!(!cleaned.contains("evil.test"), "{cleaned}");
     }
-    let folded = name.to_ascii_lowercase();
-    if folded.starts_with(b"on")
-        && folded.len() > 2
-        && folded[2..].iter().all(u8::is_ascii_alphabetic)
-    {
-        return false;
-    }
-    let Some(value) = value else {
-        return true;
-    };
-    let folded_value = value.to_ascii_lowercase();
-    if folded_value
-        .windows(11)
-        .any(|window| window == b"javascript:")
-    {
-        return false;
-    }
-    if allow_remote {
-        return true;
-    }
-    !folded_value.windows(8).any(|window| window == b"https://")
-        && !folded_value.windows(7).any(|window| window == b"http://")
-}
-
-fn without_schemes(bytes: &[u8]) -> Vec<u8> {
-    let folded = bytes.to_ascii_lowercase();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if folded
-            .get(index..)
-            .is_some_and(|rest| rest.starts_with(b"https://"))
-        {
-            index = index.saturating_add(8);
-            continue;
-        }
-        if folded
-            .get(index..)
-            .is_some_and(|rest| rest.starts_with(b"http://"))
-        {
-            index = index.saturating_add(7);
-            continue;
-        }
-        out.push(bytes[index]);
-        index = index.saturating_add(1);
-    }
-    out
 }

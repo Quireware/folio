@@ -69,6 +69,8 @@ button,input,select{font:inherit;color:inherit}
 .f-chip{flex:none;min-height:var(--tap);margin:0;padding:8px 18px;border:1.5px solid var(--ink);border-radius:999px;background:var(--paper);color:var(--ink);font-size:16px;font-weight:600;white-space:nowrap}
 .f-chip[aria-pressed="true"],.f-chip:active{background:var(--ink);color:var(--paper)}
 .f-chip:disabled{opacity:0.5}
+.f-chips--wrap{flex-wrap:wrap;overflow-x:visible}
+.f-chips--wrap .f-chip{max-width:100%;white-space:normal;overflow-wrap:anywhere;text-align:start}
 .f-tiles{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:16px;margin-top:20px}
 .f-tile{padding:20px;border:1px solid var(--card-border);border-radius:var(--radius);background:var(--card)}
 .f-tile__value{margin:0;font-size:34px;font-weight:700;letter-spacing:-0.02em}

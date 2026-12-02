@@ -34,7 +34,7 @@ pub(crate) fn entry_escapes(name: &str) -> bool {
 ///
 /// Leading zeros are ignored for the numeric comparison, so `2` sorts before
 /// `10` without converting the run to an integer.
-pub(crate) fn natural_cmp(left: &str, right: &str) -> Ordering {
+pub fn natural_cmp(left: &str, right: &str) -> Ordering {
     let mut left_chars = left.chars().peekable();
     let mut right_chars = right.chars().peekable();
     loop {

@@ -9,6 +9,8 @@ use hayro::{render, RenderSettings};
 
 use crate::error::FormatError;
 
+const MAX_PDF_EDGE: f32 = 4096.0;
+
 /// How many pages `bytes` contains.
 ///
 /// # Errors
@@ -48,12 +50,21 @@ pub fn render_pdf_png_scaled(
         .pages()
         .get(index)
         .ok_or(FormatError::Invalid { kind: "pdf" })?;
+    let (width, height) = page.render_dimensions();
+    let max_dim = width.max(height);
+    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+        return Err(FormatError::Invalid { kind: "pdf" });
+    }
+    let effective_scale = scale.min(MAX_PDF_EDGE / max_dim);
+    if !effective_scale.is_finite() || effective_scale <= 0.0 {
+        return Err(FormatError::Invalid { kind: "pdf" });
+    }
     let pixmap = render(
         page,
         &InterpreterSettings::default(),
         &RenderSettings {
-            x_scale: scale,
-            y_scale: scale,
+            x_scale: effective_scale,
+            y_scale: effective_scale,
             bg_color: WHITE,
             ..RenderSettings::default()
         },
@@ -102,10 +113,64 @@ mod tests {
             format!("4 0 obj<</Length {length}>>stream\n{stream_text}\nendstream\nendobj\n"),
             "5 0 obj<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>endobj\n".to_string(),
         ];
+        assemble(&objects)
+    }
+
+    #[test]
+    fn tiling_pattern_with_a_vast_step_draws_at_a_bounded_size() {
+        // Packt PDFs paint their first page with a tiling pattern whose step dwarfs its box;
+        // hayro 0.5.0 sized the tile from the step and asked for a 50,000-pixel square buffer.
+        let bytes = tiling_pattern_pdf();
+        let cover = super::render_pdf_png_scaled(&bytes, 0, 0.5).expect("cover");
+        assert!(cover.starts_with(b"\x89PNG"));
+        let page = render_pdf_png(&bytes, 0).expect("page");
+        assert!(page.starts_with(b"\x89PNG"));
+    }
+
+    #[test]
+    fn oversized_media_box_is_clamped_to_bounded_png_dimensions() {
+        let content = "0 0 1 rg 0 0 10 10 re f";
+        let objects = [
+            "1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n".to_string(),
+            "2 0 obj<</Type/Pages/Count 1/Kids[3 0 R]>>endobj\n".to_string(),
+            "3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 65535 65535]/Contents 4 0 R/Resources<<>>>>endobj\n".to_string(),
+            format!(
+                "4 0 obj<</Length {}>>stream\n{content}\nendstream\nendobj\n",
+                content.len()
+            ),
+        ];
+        let bytes = assemble(&objects);
+        let png = super::render_pdf_png_scaled(&bytes, 0, 2.0).expect("clamped png");
+        assert!(png.starts_with(b"\x89PNG"));
+        let width = u32::from_be_bytes([png[16], png[17], png[18], png[19]]);
+        let height = u32::from_be_bytes([png[20], png[21], png[22], png[23]]);
+        assert!(width <= 4096 && height <= 4096, "{width}x{height}");
+    }
+
+    fn tiling_pattern_pdf() -> Vec<u8> {
+        let content = "/Pattern cs /P1 scn 0 0 540 666 re f";
+        let tile = "0 0 1 rg 0 0 10 10 re f";
+        let objects = [
+            "1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n".to_string(),
+            "2 0 obj<</Type/Pages/Count 1/Kids[3 0 R]>>endobj\n".to_string(),
+            "3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 540 666]/Contents 4 0 R/Resources<</Pattern<</P1 5 0 R>>>>>>endobj\n".to_string(),
+            format!(
+                "4 0 obj<</Length {}>>stream\n{content}\nendstream\nendobj\n",
+                content.len()
+            ),
+            format!(
+                "5 0 obj<</Type/Pattern/PatternType 1/PaintType 1/TilingType 1/BBox[0 0 10 10]/XStep 100000/YStep 100000/Resources<<>>/Length {}>>stream\n{tile}\nendstream\nendobj\n",
+                tile.len()
+            ),
+        ];
+        assemble(&objects)
+    }
+
+    fn assemble(objects: &[String]) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(b"%PDF-1.4\n");
         let mut offsets = Vec::new();
-        for object in &objects {
+        for object in objects {
             offsets.push(out.len());
             out.extend_from_slice(object.as_bytes());
         }

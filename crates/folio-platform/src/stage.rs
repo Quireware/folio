@@ -19,18 +19,29 @@ use thiserror::Error;
 pub struct StagedSource {
     file: Option<File>,
     path: PathBuf,
+    length: u64,
 }
 
 impl SeekableSource for StagedSource {
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        usize::try_from(offset).map_err(|error| io::Error::new(ErrorKind::InvalidInput, error))?;
+        if offset > self.length {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "read offset is past the end",
+            ));
+        }
+        if offset == self.length || buf.is_empty() {
+            return Ok(0);
+        }
         let file = self.file()?;
         file.seek(SeekFrom::Start(offset))?;
         file.read(buf)
     }
 
     fn len(&self) -> io::Result<u64> {
-        let file = self.file.as_ref().ok_or_else(closed)?;
-        Ok(file.metadata()?.len())
+        let _file = self.file.as_ref().ok_or_else(closed)?;
+        Ok(self.length)
     }
 }
 
@@ -153,7 +164,7 @@ pub fn stage_unseekable(
     if let Err(error) = partial.rewind() {
         return partial.fail(PlatformError::Io(error));
     }
-    partial.into_staged()
+    partial.into_staged(written)
 }
 
 struct PartialFile {
@@ -186,7 +197,7 @@ impl PartialFile {
         Err(error)
     }
 
-    fn into_staged(mut self) -> Result<StagedSource, PlatformError> {
+    fn into_staged(mut self, length: u64) -> Result<StagedSource, PlatformError> {
         let Some(file) = self.file.take() else {
             self.path.clear();
             return Err(PlatformError::Io(closed()));
@@ -195,6 +206,7 @@ impl PartialFile {
         Ok(StagedSource {
             file: Some(file),
             path,
+            length,
         })
     }
 }
@@ -247,6 +259,9 @@ mod tests {
         let read = staged.read_at(0, &mut got)?;
         assert_eq!(read, payload.len());
         assert_eq!(got, payload);
+        assert_eq!(staged.read_at(limit, &mut got)?, 0);
+        let past_end = staged.read_at(limit + 1, &mut got).expect_err("past end");
+        assert_eq!(past_end.kind(), std::io::ErrorKind::InvalidInput);
         let path = dir.0.join("staged.bin");
         assert!(path.is_file());
         drop(staged);

@@ -7,9 +7,9 @@ use crate::settings::settings_actions;
 
 use super::{
     add_server_clicked, browse_clicked, cancel_edit_clicked, change_font, delete_server_clicked,
-    edit_server_clicked, pressed, save_edit_clicked, set_appearance, start_scan, sync_clicked,
-    test_connection_clicked, test_edit_clicked, test_saved_clicked, title_of,
-    use_as_kavita_clicked, ModelSignal,
+    edit_server_clicked, pressed, save_edit_clicked, set_appearance, sync_clicked,
+    test_connection_clicked, test_edit_clicked, test_saved_clicked, use_as_kavita_clicked,
+    ModelSignal,
 };
 
 const APPEARANCES: [(&str, &str); 5] = [
@@ -86,7 +86,8 @@ pub(super) fn settings_screen(model: ModelSignal) -> Element {
 pub(super) fn history_screen(model: ModelSignal) -> Element {
     let status = model.read().status.clone();
     let history = model.read().history.clone();
-    let items = model.read().items.clone();
+    // clone: an Arc, shared with the render rather than copied
+    let catalogue = model.read().catalogue.clone();
     rsx! {
         main {
             header {
@@ -100,7 +101,7 @@ pub(super) fn history_screen(model: ModelSignal) -> Element {
                 ul {
                     class: "f-list",
                     for id in history {
-                        li { key: "{id}", class: "f-list__item", "{title_of(&items, &id)}" }
+                        li { key: "{id}", class: "f-list__item", "{catalogue.title(&id)}" }
                     }
                 }
             }
@@ -239,7 +240,7 @@ fn section_body(model: ModelSignal, action: &str) -> Element {
     match action {
         "appearance" => appearance_section(model),
         "reader" => reader_section(model),
-        "library" => library_section(model),
+        "library" => super::folders::library_section(model),
         "sync_now" => sync_section(model),
         _ => rsx! { p { } },
     }
@@ -272,19 +273,6 @@ fn reader_section(model: ModelSignal) -> Element {
             button { class: "f-btn", onclick: move |_| change_font(model, false), "A-" }
             span { class: "f-stepper__value", "Font {font_px} px" }
             button { class: "f-btn", onclick: move |_| change_font(model, true), "A+" }
-        }
-    }
-}
-
-fn library_section(model: ModelSignal) -> Element {
-    rsx! {
-        div {
-            class: "f-actions",
-            button {
-                class: "f-btn f-btn--action",
-                onclick: move |_| start_scan(model),
-                "Rescan"
-            }
         }
     }
 }

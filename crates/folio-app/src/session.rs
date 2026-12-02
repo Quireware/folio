@@ -2,6 +2,8 @@
 //!
 //! Chapter markup stays here. The screen receives text blocks, never a HTML string.
 
+use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
@@ -9,13 +11,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use base64::Engine as _;
 use folio_core::{FileType, SeekableSource};
 use folio_formats::{
     open_cb7, open_cbr, open_cbt, open_cbz, open_epub, open_image_folder, open_mobi,
     pdf_page_count, render_pdf_png, ImageEntry,
 };
-use folio_library::{scan_listing, ScanDepth, ScanOutcome, ScanRequest};
-use folio_platform::list_directory;
+use folio_library::{scan_listing_reporting, ScanDepth, ScanOutcome, ScanRequest};
+use folio_platform::list_directory_partial;
 use folio_server::{progress_write_supported, AuthConfig, ServerConnection, ServerKind};
 use folio_storage::{
     summarise, Bookmark, CatalogItem, Database, ReadingSession, ReadingStats, StoredServer,
@@ -23,11 +26,13 @@ use folio_storage::{
 use folio_sync::{Adapter, ReplayStatus, SyncQueue, SyncQueueItem};
 
 use crate::kavita::MirrorStep;
+use crate::library_paths::{beneath, locate, LibraryFolder};
 use crate::shell::ShelfProgress;
 
 static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Folders under the device library parent, in scan order.
+/// Folders under the device library parent that Folio scanned before library folders were
+/// configurable. The first-run migration adopts those that exist.
 pub const LIBRARY_FOLDERS: [&str; 5] = ["Books", "Articles", "Kids", "Download", "Documents"];
 
 /// Why a library or reader operation stopped.
@@ -51,6 +56,9 @@ pub enum SessionError {
     /// `relative` left the library root.
     #[error("a catalog path escapes the library root")]
     Escape,
+    /// A configured library folder is missing or now resolves somewhere else.
+    #[error("the library folder {0} is not available")]
+    FolderUnavailable(String),
     /// The clock is before the Unix epoch or does not fit in `i64`.
     #[error("the clock could not be read")]
     Clock,
@@ -220,35 +228,6 @@ pub fn chapter_blocks(html: &str) -> Vec<TextBlock> {
     blocks
 }
 
-/// Standard base64, with padding.
-pub fn encode_base64(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3).saturating_mul(4));
-    let mut index = 0;
-    while index + 3 <= bytes.len() {
-        push_quantum(
-            &mut out,
-            TABLE,
-            (u32::from(bytes[index]) << 16)
-                | (u32::from(bytes[index + 1]) << 8)
-                | u32::from(bytes[index + 2]),
-            4,
-        );
-        index = index.saturating_add(3);
-    }
-    let rest = bytes.len() - index;
-    if rest == 1 {
-        push_quantum(&mut out, TABLE, u32::from(bytes[index]) << 16, 2);
-        out.push('=');
-        out.push('=');
-    } else if rest == 2 {
-        let value = (u32::from(bytes[index]) << 16) | (u32::from(bytes[index + 1]) << 8);
-        push_quantum(&mut out, TABLE, value, 3);
-        out.push('=');
-    }
-    out
-}
-
 /// MIME type for a page file name. Unknown names are `application/octet-stream`.
 pub fn page_media_type(name: &str) -> &'static str {
     let extension = name.rsplit('.').next().unwrap_or("");
@@ -267,18 +246,13 @@ pub fn page_media_type(name: &str) -> &'static str {
     }
 }
 
-/// `data:` URL for one page. Callers pass the visible page only.
+/// `data:` URL for one page image.
 pub fn page_data_url(name: &str, bytes: &[u8]) -> String {
     let mut url = String::from("data:");
     url.push_str(page_media_type(name));
     url.push_str(";base64,");
-    url.push_str(&encode_base64(bytes));
+    base64::engine::general_purpose::STANDARD.encode_string(bytes, &mut url);
     url
-}
-
-/// Device library parent. Android shared storage lives here.
-pub fn library_parent() -> PathBuf {
-    PathBuf::from("/storage/emulated/0")
 }
 
 /// Application files directory, outside the scanned folders.
@@ -332,74 +306,116 @@ pub fn book_path(library: &Path, relative: &str) -> Result<PathBuf, SessionError
     }
 }
 
-/// One identity scan of the library folders that exist under `parent`.
+/// One identity scan of the configured library folders.
 ///
-/// Listings are prefixed with the folder name and stored in one call, so a
-/// second folder does not retire the first. Pass 2 does not run. A folder
-/// that cannot be listed keeps previously stored rows.
+/// Each listing entry becomes a catalogue id by prefixing it with its folder's absolute
+/// path, so the strings `scan_listing` receives are absolute ids rather than the
+/// root-relative paths `ListedPath::relative` normally holds. Pass 2 does not run. Rows are
+/// retired here rather than by `scan_listing`: a row inside no configured folder, or one no
+/// longer found in a folder that was read, is deleted; rows under a folder or subdirectory
+/// that could not be read are kept.
 ///
 /// # Errors
 ///
-/// Returns an error when the catalog write fails. An unreadable folder is
-/// reported on [`LibraryScan::unreadable`] instead.
+/// Returns an error when a catalog read or write fails. An unavailable folder or an
+/// unreadable subdirectory is reported on [`LibraryScan::unreadable`] instead.
 pub fn scan_libraries(
-    parent: &Path,
+    folders: &[LibraryFolder],
     db: &Database,
     cover_dir: &Path,
+    progress: &mut dyn FnMut(ScanProgress<'_>),
 ) -> Result<LibraryScan, SessionError> {
+    // The listing, sniff and storage callbacks all report through `progress`; they never run
+    // at the same time, so the cell is never borrowed twice.
+    let progress = RefCell::new(progress);
+    let report = |step: ScanProgress<'_>| {
+        if let Ok(mut call) = progress.try_borrow_mut() {
+            (*call)(step);
+        }
+    };
     let mut entries = Vec::new();
     let mut unreadable = Vec::new();
-    let mut complete = true;
-    for folder in LIBRARY_FOLDERS {
-        let dir = parent.join(folder);
-        match fs::metadata(&dir) {
-            Ok(metadata) if metadata.is_dir() => {}
-            Ok(_) => continue,
-            Err(error) if error.kind() == ErrorKind::NotFound => continue,
-            Err(error) => {
-                complete = false;
-                unreadable.push(format!("{folder}: {error}"));
-                continue;
-            }
+    let mut held = Vec::new();
+    for folder in folders {
+        if !folder.resolves() {
+            unreadable.push(folder.as_str().to_owned());
+            held.push(folder.as_str().to_owned());
+            continue;
         }
-        match list_directory(&dir) {
-            Ok(listed) => {
-                for mut entry in listed {
-                    entry.relative = format!("{folder}/{}", entry.relative);
+        let mut files = 0usize;
+        let listed = list_directory_partial(folder.path(), &mut |entry| {
+            if !entry.is_dir {
+                files = files.saturating_add(1);
+                report(ScanProgress::Reading {
+                    folder: folder.as_str(),
+                    files,
+                });
+            }
+        });
+        match listed {
+            Ok(listing) => {
+                for subdirectory in listing.unreadable {
+                    let id = format!("{}/{subdirectory}", folder.as_str());
+                    // clone: the status line and the retirement check each keep the path
+                    unreadable.push(id.clone());
+                    held.push(id);
+                }
+                for mut entry in listing.entries {
+                    entry.relative = format!("{}/{}", folder.as_str(), entry.relative);
                     entries.push(entry);
                 }
             }
             Err(error) => {
-                complete = false;
-                unreadable.push(format!("{folder}: {}", error_chain(&error)));
+                unreadable.push(format!("{}: {}", folder.as_str(), error_chain(&error)));
+                held.push(folder.as_str().to_owned());
             }
         }
     }
     let cancel = AtomicBool::new(false);
     let request = ScanRequest {
         entries: &entries,
-        complete,
+        complete: false,
         cover_dir,
         cancel: &cancel,
         depth: ScanDepth::Identity,
     };
-    let mut sniff = |relative: &str| -> Option<Vec<u8>> {
-        let path = book_path(parent, relative).ok()?;
+    let mut checked = 0usize;
+    let mut sniff = |id: &str| -> Option<Vec<u8>> {
+        checked = checked.saturating_add(1);
+        report(ScanProgress::Checking { files: checked });
+        let path = locate(folders, id).ok()?;
         let mut source = FileSource::open(&path).ok()?;
         let mut buf = [0u8; 512];
         let count = source.read_at(0, &mut buf).ok()?;
         Some(buf[..count].to_vec())
     };
-    let mut open = |_relative: &str, _kind: FileType| {
+    let mut open = |_id: &str, _kind: FileType| {
         Err(folio_library::ScanError::Format(
             folio_formats::FormatError::Invalid { kind: "identity" },
         ))
     };
-    let outcome = scan_listing(db, &request, &mut sniff, &mut open)?;
+    let mut adding = |done: usize, total: usize| report(ScanProgress::Adding { done, total });
+    let mut outcome = scan_listing_reporting(db, &request, &mut sniff, &mut open, &mut adding)?;
+    for item in db.catalog()? {
+        if retired(&item.id, folders, &held, &outcome.seen) {
+            db.delete_item(&item.id)?;
+        }
+    }
+    outcome.rows = db.catalog()?;
     Ok(LibraryScan {
         outcome,
         unreadable,
     })
+}
+
+/// Whether a stored row leaves the catalogue after a scan that saw `seen` and could not read
+/// beneath any of `held`.
+fn retired(id: &str, folders: &[LibraryFolder], held: &[String], seen: &BTreeSet<String>) -> bool {
+    if !folders.iter().any(|folder| folder.covers(id)) {
+        return true;
+    }
+    let kept = held.iter().any(|prefix| beneath(prefix, id).is_some());
+    !kept && !seen.contains(id)
 }
 
 /// Result of [`scan_libraries`].
@@ -407,8 +423,72 @@ pub fn scan_libraries(
 pub struct LibraryScan {
     /// Rows stored by the identity scan.
     pub outcome: ScanOutcome,
-    /// Folders that exist but could not be listed, with the platform error.
+    /// Folders that are unavailable or could not be listed, and subdirectories that could not
+    /// be read, with the platform error where there is one.
     pub unreadable: Vec<String>,
+}
+
+/// What a running scan is doing, for the status line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanProgress<'a> {
+    /// Listing `folder`, with `files` files found in it so far.
+    Reading {
+        /// The library folder being listed.
+        folder: &'a str,
+        /// Files listed so far in that folder.
+        files: usize,
+    },
+    /// Reading the start of files whose extension names no format.
+    Checking {
+        /// Files checked so far.
+        files: usize,
+    },
+    /// Storing identity rows in the catalogue.
+    Adding {
+        /// Books stored so far.
+        done: usize,
+        /// Books found by the listing.
+        total: usize,
+    },
+}
+
+impl ScanProgress<'_> {
+    /// The status line for this step, such as `Adding books… 1,200 of 4,815`.
+    pub fn status(&self) -> String {
+        match self {
+            Self::Reading { folder, files } => {
+                format!("Reading {folder}… {}", counted(*files, "file", "files"))
+            }
+            Self::Checking { files } => {
+                format!("Checking file types… {}", counted(*files, "file", "files"))
+            }
+            Self::Adding { done, total } => {
+                format!("Adding books… {} of {}", grouped(*done), grouped(*total))
+            }
+        }
+    }
+}
+
+/// `count` with the singular or plural noun, digits grouped in threes.
+pub(crate) fn counted(count: usize, one: &str, many: &str) -> String {
+    if count == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{} {many}", grouped(count))
+    }
+}
+
+/// `count` with its digits grouped in threes by commas, such as `12,480`.
+pub(crate) fn grouped(count: usize) -> String {
+    let digits = count.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
 }
 
 /// A book opened for the screen.
@@ -500,27 +580,28 @@ impl OpenedBook {
     }
 }
 
-/// Open one catalog id under `library`.
+/// Open one catalog id from the configured folders.
 ///
 /// EPUB and MOBI return text. PDF returns the file so one page can be drawn.
 /// CBZ, CB7, CBT, CBR, and image folders return page images.
 ///
 /// # Errors
 ///
-/// Returns an error when the path escapes `library` or the file cannot be parsed.
+/// Returns an error when no folder covers `id`, the id escapes its folder, the folder is
+/// unavailable, or the file cannot be parsed.
 pub fn open_at(
-    library: &Path,
-    relative: &str,
+    folders: &[LibraryFolder],
+    id: &str,
     file_type: &str,
 ) -> Result<OpenedBook, SessionError> {
-    let path = book_path(library, relative)?;
+    let path = locate(folders, id)?;
     match file_type {
-        "pdf" => open_pdf_file(&path, relative),
-        "cbr" => open_comic_file(&path, relative, file_type),
-        "epub" => open_epub_file(&path, relative),
-        "mobi" => open_mobi_file(&path, relative),
-        "cbz" | "cb7" | "cbt" => open_comic_file(&path, relative, file_type),
-        "image-folder" => open_image_dir(&path, relative),
+        "pdf" => open_pdf_file(&path, id),
+        "cbr" => open_comic_file(&path, id, file_type),
+        "epub" => open_epub_file(&path, id),
+        "mobi" => open_mobi_file(&path, id),
+        "cbz" | "cb7" | "cbt" => open_comic_file(&path, id, file_type),
+        "image-folder" => open_image_dir(&path, id),
         _ => Err(SessionError::Unsupported),
     }
 }
@@ -580,18 +661,21 @@ pub struct LibrarySnapshot {
 /// Returns an error when a catalog read fails.
 pub fn load_snapshot(db: &Database) -> Result<LibrarySnapshot, SessionError> {
     let items = db.catalog()?;
-    let mut progress = Vec::new();
-    for item in &items {
-        if let Some(reading) = db.reading(&item.id)? {
-            progress.push(ShelfProgress {
-                // clone: the shelf owns the id separately from the catalog row
-                book_id: item.id.clone(),
-                updated_at: reading.updated_at,
-                complete: reading.complete,
-                page: reading.page,
-            });
-        }
-    }
+    let catalogued = items
+        .iter()
+        .map(|item| item.id.as_str())
+        .collect::<BTreeSet<_>>();
+    let progress = db
+        .readings()?
+        .into_iter()
+        .filter(|(book_id, _)| catalogued.contains(book_id.as_str()))
+        .map(|(book_id, reading)| ShelfProgress {
+            book_id,
+            updated_at: reading.updated_at,
+            complete: reading.complete,
+            page: reading.page,
+        })
+        .collect::<Vec<_>>();
     let sessions = db.sessions()?;
     let file_types = items
         .iter()
@@ -898,19 +982,6 @@ struct Tag {
     comment: bool,
     name: String,
     next: usize,
-}
-
-fn push_quantum(out: &mut String, table: &[u8; 64], value: u32, count: u32) {
-    let shifts = [18u32, 12, 6, 0];
-    for shift in shifts.iter().take(usize::try_from(count).unwrap_or(0)) {
-        let index = (value >> shift) & 0x3F;
-        out.push(base64_char(table, index));
-    }
-}
-
-fn base64_char(table: &[u8; 64], index: u32) -> char {
-    let offset = usize::try_from(index).unwrap_or(0);
-    char::from(table.get(offset).copied().unwrap_or(b'A'))
 }
 
 fn now_ms() -> Result<i64, SessionError> {
@@ -1374,15 +1445,37 @@ fn find_slice(bytes: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::{
-        add_server, book_path, browse_message, chapter_blocks, edit_server, encode_base64,
-        load_snapshot, open_at, open_database, page_data_url, record_page_count, save_place,
-        scan_libraries, sync_now, FileSource, OpenedBook, SessionError, TextBlock,
+        add_server, book_path, browse_message, chapter_blocks, edit_server, load_snapshot, open_at,
+        open_database, page_data_url, record_page_count, save_place, scan_libraries, sync_now,
+        FileSource, LibraryScan, OpenedBook, ScanProgress, SessionError, TextBlock,
     };
+    use crate::library_paths::{parse_folders, LibraryFolder};
     use folio_core::SeekableSource;
     use folio_storage::CatalogItem;
     use std::fs;
+    #[cfg(unix)]
+    use std::fs::Permissions;
     use std::io::Write;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
+
+    fn folders_at(paths: &[&Path]) -> Vec<LibraryFolder> {
+        let joined = paths
+            .iter()
+            .map(|path| path.to_str().expect("utf-8 path"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        parse_folders(&joined)
+    }
+
+    fn id(path: &Path) -> String {
+        path.to_str().expect("utf-8 path").to_owned()
+    }
+
+    fn ids_of(scan: &LibraryScan) -> Vec<String> {
+        scan.outcome.rows.iter().map(|row| row.id.clone()).collect()
+    }
 
     #[test]
     fn chapter_blocks_decode_entities_and_keep_multibyte_text() {
@@ -1464,49 +1557,119 @@ mod tests {
     }
 
     #[test]
-    fn identity_scan_keeps_books_and_download_together() {
+    fn identity_scan_catalogues_two_folders_under_absolute_ids() {
         let parent = tempfile::tempdir().expect("parent");
-        fs::create_dir(parent.path().join("Books")).expect("books");
-        fs::write(parent.path().join("Books/Hello.epub"), b"not-a-real-epub").expect("epub");
-        fs::create_dir(parent.path().join("Download")).expect("download");
-        fs::write(parent.path().join("Download/Note.pdf"), b"%PDF-1.4").expect("pdf");
+        let base = parent.path().canonicalize().expect("base");
+        let (books, comics) = (base.join("Books"), base.join("Comics"));
+        fs::create_dir(&books).expect("books");
+        fs::write(books.join("Hello.epub"), b"not-a-real-epub").expect("epub");
+        fs::create_dir(&comics).expect("comics");
+        fs::write(comics.join("Scan"), b"%PDF-1.4\n").expect("extensionless pdf");
         let files = tempfile::tempdir().expect("files");
         let db = open_database(files.path()).expect("db");
-        let scan =
-            scan_libraries(parent.path(), &db, &super::cover_dir(files.path())).expect("scan");
-        let ids = scan
-            .outcome
-            .rows
-            .iter()
-            .map(|row| row.id.as_str())
-            .collect::<Vec<_>>();
-        assert!(ids.contains(&"Books/Hello.epub"));
-        assert!(ids.contains(&"Download/Note.pdf"));
+        let covers = super::cover_dir(files.path());
+        let folders = folders_at(&[&books, &comics]);
+
+        let mut steps = Vec::new();
+        let scan = scan_libraries(&folders, &db, &covers, &mut |step| {
+            steps.push(step.status())
+        })
+        .expect("scan");
+        let (hello, scanned) = (id(&books.join("Hello.epub")), id(&comics.join("Scan")));
+        assert_eq!(ids_of(&scan), [hello.clone(), scanned.clone()]);
         assert!(scan.outcome.opened.is_empty());
         assert!(scan.unreadable.is_empty());
-        let epub = scan
-            .outcome
-            .rows
-            .iter()
-            .find(|row| row.id == "Books/Hello.epub")
-            .expect("epub row");
+        let books_text = id(&books);
+        assert!(steps.contains(&format!("Reading {books_text}… 1 file")));
+        assert!(steps.contains(&"Checking file types… 1 file".to_owned()));
+        assert_eq!(
+            steps.last().map(String::as_str),
+            Some("Adding books… 2 of 2")
+        );
+        let epub = &scan.outcome.rows[0];
         assert_eq!(epub.file_type, "epub");
         assert_eq!(epub.size, Some(15));
-        let again =
-            scan_libraries(parent.path(), &db, &super::cover_dir(files.path())).expect("again");
-        let ids = again
-            .outcome
-            .rows
-            .iter()
-            .map(|row| row.id.as_str())
-            .collect::<Vec<_>>();
-        assert!(ids.contains(&"Books/Hello.epub"));
-        assert!(ids.contains(&"Download/Note.pdf"));
+        assert_eq!(scan.outcome.rows[1].file_type, "pdf");
+
+        let again = scan_libraries(&folders, &db, &covers, &mut |_| {}).expect("again");
+        assert_eq!(ids_of(&again), [hello, scanned]);
         let database_path = files.path().join("folio.sqlite");
         assert!(database_path.is_file());
-        assert!(!database_path.starts_with(parent.path()));
+        assert!(!database_path.starts_with(&base));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn scan_retires_by_folder_and_keeps_what_it_could_not_read() {
+        let parent = tempfile::tempdir().expect("parent");
+        let base = parent.path().canonicalize().expect("base");
+        let (books, card) = (base.join("Books"), base.join("Card"));
+        fs::create_dir_all(books.join("locked")).expect("books");
+        fs::create_dir(&card).expect("card");
+        fs::write(books.join("Keep.epub"), b"epub").expect("keep");
+        fs::write(books.join("Gone.epub"), b"epub").expect("gone");
+        fs::write(books.join("locked/Inner.epub"), b"epub").expect("inner");
+        fs::write(card.join("Away.epub"), b"epub").expect("away");
+        let files = tempfile::tempdir().expect("files");
+        let db = open_database(files.path()).expect("db");
+        let covers = super::cover_dir(files.path());
+        let both = folders_at(&[&books, &card]);
+        let (keep, gone) = (id(&books.join("Keep.epub")), id(&books.join("Gone.epub")));
+        let (inner, away) = (
+            id(&books.join("locked/Inner.epub")),
+            id(&card.join("Away.epub")),
+        );
+        scan_libraries(&both, &db, &covers, &mut |_| {}).expect("first");
+        save_place(&db, &gone, "chapter:1", 1, "chapter:1", false).expect("place");
+
+        fs::rename(&card, base.join("Card-out")).expect("unmount");
+        fs::remove_file(books.join("Gone.epub")).expect("delete");
+        let locked = books.join("locked");
+        fs::set_permissions(&locked, Permissions::from_mode(0o000)).expect("lock");
+        let readable_anyway = fs::read_dir(&locked).is_ok();
+        let second = scan_libraries(&both, &db, &covers, &mut |_| {});
+        fs::set_permissions(&locked, Permissions::from_mode(0o755)).expect("unlock");
+        let second = second.expect("second");
+        let ids = ids_of(&second);
+        assert!(ids.contains(&keep));
+        assert!(
+            !ids.contains(&gone),
+            "a deleted book leaves a healthy folder"
+        );
+        assert!(ids.contains(&away), "an unmounted folder keeps its books");
+        assert!(second.unreadable.contains(&id(&card)));
+        if !readable_anyway {
+            assert!(
+                ids.contains(&inner),
+                "an unreadable subdirectory keeps its books"
+            );
+            assert!(second.unreadable.contains(&id(&locked)));
+        }
+        assert!(
+            db.reading(&gone).expect("reading").is_some(),
+            "retiring keeps progress"
+        );
+
+        let only_books = folders_at(&[&books]);
+        let third = scan_libraries(&only_books, &db, &covers, &mut |_| {}).expect("third");
+        assert!(
+            !ids_of(&third).contains(&away),
+            "a removed folder's books leave"
+        );
+        assert!(ids_of(&third).contains(&keep));
+
+        let real = base.join("Books-real");
+        fs::rename(&books, &real).expect("move");
+        std::os::unix::fs::symlink(&real, &books).expect("swap");
+        let swapped = scan_libraries(&only_books, &db, &covers, &mut |_| {}).expect("swapped");
+        assert_eq!(swapped.unreadable, [id(&books)]);
+        assert!(ids_of(&swapped).contains(&keep));
+
+        let empty = scan_libraries(&[], &db, &covers, &mut |_| {}).expect("empty");
+        assert!(empty.outcome.rows.is_empty());
+    }
+
+    #[cfg(unix)]
     #[test]
     fn book_path_rejects_parent_segments_and_outside_symlinks() {
         assert!(book_path(Path::new("/library"), "..").is_err());
@@ -1531,18 +1694,20 @@ mod tests {
     #[test]
     fn pdf_mobi_and_cbr_open_as_books() {
         let root = tempfile::tempdir().expect("root");
-        fs::create_dir(root.path().join("Books")).expect("books");
-        fs::write(root.path().join("Books/Note.pdf"), one_page_pdf()).expect("pdf");
-        fs::write(root.path().join("Books/Cafe.mobi"), sample_mobi()).expect("mobi");
-        fs::write(root.path().join("Books/Old.cbr"), sample_cbr()).expect("cbr");
-        fs::write(root.path().join("Books/Broken.cbr"), b"Rar!").expect("junk");
+        let books = root.path().canonicalize().expect("root path").join("Books");
+        fs::create_dir(&books).expect("books");
+        fs::write(books.join("Note.pdf"), one_page_pdf()).expect("pdf");
+        fs::write(books.join("Cafe.mobi"), sample_mobi()).expect("mobi");
+        fs::write(books.join("Old.cbr"), sample_cbr()).expect("cbr");
+        fs::write(books.join("Broken.cbr"), b"Rar!").expect("junk");
+        let folders = folders_at(&[&books]);
 
-        let pdf = open_at(root.path(), "Books/Note.pdf", "pdf").expect("open pdf");
+        let pdf = open_at(&folders, &id(&books.join("Note.pdf")), "pdf").expect("open pdf");
         assert!(matches!(pdf, OpenedBook::Pdf { page_count: 1, .. }));
         let png = pdf.pdf_png(0).expect("png");
         assert!(png.starts_with(b"\x89PNG"));
 
-        let mobi = open_at(root.path(), "Books/Cafe.mobi", "mobi").expect("open mobi");
+        let mobi = open_at(&folders, &id(&books.join("Cafe.mobi")), "mobi").expect("open mobi");
         assert_eq!(mobi.title(), "Cafe");
         assert_eq!(
             mobi.blocks(0),
@@ -1551,7 +1716,7 @@ mod tests {
             }]
         );
 
-        let cbr = open_at(root.path(), "Books/Old.cbr", "cbr").expect("open cbr");
+        let cbr = open_at(&folders, &id(&books.join("Old.cbr")), "cbr").expect("open cbr");
         match &cbr {
             OpenedBook::Pages { pages, .. } => {
                 assert_eq!(pages.len(), 1);
@@ -1559,8 +1724,13 @@ mod tests {
             }
             other => panic!("expected pages, got {other:?}"),
         }
-        assert!(open_at(root.path(), "Books/Broken.cbr", "cbr").is_err());
-        assert!(open_at(root.path(), "Books/../../etc/passwd", "epub").is_err());
+        assert!(open_at(&folders, &id(&books.join("Broken.cbr")), "cbr").is_err());
+        let escape = format!("{}/../../etc/passwd", id(&books));
+        assert!(open_at(&folders, &escape, "epub").is_err());
+        assert!(matches!(
+            open_at(&folders, "/etc/passwd", "epub"),
+            Err(SessionError::Escape)
+        ));
     }
 
     #[test]
@@ -1652,12 +1822,18 @@ mod tests {
 
     #[test]
     fn base64_and_data_url_use_the_standard_alphabet() {
-        assert_eq!(encode_base64(b""), "");
-        assert_eq!(encode_base64(b"f"), "Zg==");
-        assert_eq!(encode_base64(b"fo"), "Zm8=");
-        assert_eq!(encode_base64(b"foo"), "Zm9v");
-        assert_eq!(encode_base64(b"hello"), "aGVsbG8=");
+        assert_eq!(page_data_url("a.png", b""), "data:image/png;base64,");
         assert_eq!(page_data_url("a.png", b"f"), "data:image/png;base64,Zg==");
+        assert_eq!(page_data_url("a.png", b"fo"), "data:image/png;base64,Zm8=");
+        assert_eq!(page_data_url("a.png", b"foo"), "data:image/png;base64,Zm9v");
+        assert_eq!(
+            page_data_url("a.jpg", b"hello"),
+            "data:image/jpeg;base64,aGVsbG8="
+        );
+        assert_eq!(
+            page_data_url("a.png", &[0xfb, 0xff]),
+            "data:image/png;base64,+/8="
+        );
     }
 
     fn one_page_pdf() -> Vec<u8> {
@@ -1775,6 +1951,29 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_keeps_progress_for_catalogued_books_only() {
+        let files = tempfile::tempdir().expect("files");
+        let db = open_database(files.path()).expect("db");
+        db.upsert_item(sample("Books/Hello.epub", "epub"))
+            .expect("item");
+        db.upsert_item(sample("Books/Later.epub", "epub"))
+            .expect("item");
+        save_place(&db, "Books/Later.epub", "chapter:1", 1, "chapter:1", false).expect("later");
+        save_place(&db, "Books/Hello.epub", "chapter:2", 2, "chapter:2", false).expect("hello");
+        save_place(&db, "Gone/Old.epub", "chapter:5", 5, "chapter:5", false).expect("orphan");
+
+        let snapshot = load_snapshot(&db).expect("snapshot");
+
+        let ids = snapshot
+            .progress
+            .iter()
+            .map(|row| row.book_id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["Books/Hello.epub", "Books/Later.epub"]);
+        assert_eq!(snapshot.progress[0].page, Some(2));
+    }
+
+    #[test]
     fn record_page_count_fills_and_corrects_the_count() {
         let files = tempfile::tempdir().expect("files");
         let db = open_database(files.path()).expect("db");
@@ -1796,5 +1995,30 @@ mod tests {
         )
         .expect("line");
         assert_eq!(line.label, "Chapter 3 of 24");
+    }
+
+    #[test]
+    fn scan_progress_reads_as_sentences() {
+        let reading = ScanProgress::Reading {
+            folder: "/sd/Books",
+            files: 12_480,
+        };
+        assert_eq!(reading.status(), "Reading /sd/Books… 12,480 files");
+        assert_eq!(
+            ScanProgress::Checking { files: 1 }.status(),
+            "Checking file types… 1 file"
+        );
+        assert_eq!(
+            ScanProgress::Adding {
+                done: 1_200,
+                total: 4_815
+            }
+            .status(),
+            "Adding books… 1,200 of 4,815"
+        );
+        assert_eq!(super::grouped(0), "0");
+        assert_eq!(super::grouped(999), "999");
+        assert_eq!(super::grouped(1_000), "1,000");
+        assert_eq!(super::grouped(1_234_567), "1,234,567");
     }
 }

@@ -92,8 +92,13 @@ pub fn import_backup(db: &Database, json: &str) -> Result<(), StorageError> {
     if backup.schema != SCHEMA_VERSION {
         return Err(StorageError::Schema);
     }
+    validate_backup(&backup)?;
     db.work(move |conn| {
         let tx = conn.transaction()?;
+        tx.execute("DELETE FROM items", [])?;
+        tx.execute("DELETE FROM progress", [])?;
+        tx.execute("DELETE FROM settings", [])?;
+        tx.execute("DELETE FROM servers", [])?;
         for item in &backup.items {
             catalog::upsert(&tx, item)?;
         }
@@ -142,6 +147,34 @@ pub fn import_backup(db: &Database, json: &str) -> Result<(), StorageError> {
         tx.commit()?;
         Ok(())
     })
+}
+
+fn validate_backup(backup: &Backup) -> Result<(), StorageError> {
+    if backup
+        .items
+        .iter()
+        .any(|item| item.id.is_empty() || item.source.is_empty())
+    {
+        return Err(StorageError::EmptyId);
+    }
+    if backup
+        .progress
+        .iter()
+        .any(|row| row.book_id.is_empty() || row.locator.is_empty())
+    {
+        return Err(StorageError::EmptyId);
+    }
+    if backup.settings.iter().any(|setting| setting.key.is_empty()) {
+        return Err(StorageError::EmptyId);
+    }
+    if backup
+        .servers
+        .iter()
+        .any(|server| server.id.is_empty() || server.kind.is_empty() || server.url.is_empty())
+    {
+        return Err(StorageError::EmptyId);
+    }
+    Ok(())
 }
 
 /// Setting value, or `"off"` when the key is absent.
@@ -215,4 +248,99 @@ fn read_backup(conn: &mut Connection) -> Result<Backup, StorageError> {
         settings,
         servers,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{export_backup, import_backup, Backup, ServerBackup, SCHEMA_VERSION};
+    use crate::{CatalogItem, Database, StorageError, StoredServer};
+
+    #[test]
+    fn import_backup_replaces_existing_rows_and_rejects_empty_ids() {
+        let dir = tempfile::tempdir().expect("dir");
+        let db = Database::open(&dir.path().join("folio.sqlite")).expect("db");
+        db.upsert_item(CatalogItem {
+            id: "keep".to_owned(),
+            source: "/keep.epub".to_owned(),
+            label: "Keep".to_owned(),
+            file_type: "epub".to_owned(),
+            size: Some(10),
+            modified_ms: Some(1),
+            series_guess: String::new(),
+            series: None,
+            title: "Keep".to_owned(),
+            page_count: None,
+            image_child_count: None,
+            fingerprint: "fp".to_owned(),
+            enriched_fingerprint: None,
+        })
+        .expect("item");
+        db.set_setting("appearance", "light").expect("setting");
+        let snapshot = export_backup(&db).expect("export");
+
+        db.upsert_item(CatalogItem {
+            id: "stale".to_owned(),
+            source: "/stale.epub".to_owned(),
+            label: "Stale".to_owned(),
+            file_type: "epub".to_owned(),
+            size: Some(10),
+            modified_ms: Some(1),
+            series_guess: String::new(),
+            series: None,
+            title: "Stale".to_owned(),
+            page_count: None,
+            image_child_count: None,
+            fingerprint: "fp2".to_owned(),
+            enriched_fingerprint: None,
+        })
+        .expect("stale item");
+        db.set_setting("kavita.invalid_cert.old", "on")
+            .expect("stale setting");
+        crate::upsert_server(
+            &db,
+            StoredServer {
+                id: "old-srv".to_owned(),
+                kind: "kavita".to_owned(),
+                url: "https://old.example".to_owned(),
+                display_name: "Old".to_owned(),
+                secret_ref: None,
+            },
+        )
+        .expect("stale server");
+
+        import_backup(&db, &snapshot).expect("import replaces");
+        let ids: Vec<String> = db
+            .catalog()
+            .expect("catalog")
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        assert_eq!(ids, vec!["keep".to_owned()]);
+        assert!(crate::servers(&db).expect("servers").is_empty());
+        assert!(db
+            .settings()
+            .expect("settings")
+            .iter()
+            .all(|(k, _)| k != "kavita.invalid_cert.old"));
+
+        let bad = Backup {
+            schema: SCHEMA_VERSION,
+            items: Vec::new(),
+            progress: Vec::new(),
+            settings: Vec::new(),
+            servers: vec![ServerBackup {
+                id: String::new(),
+                kind: "kavita".to_owned(),
+                url: "https://x.example".to_owned(),
+                display_name: "Bad".to_owned(),
+                secret_ref: None,
+            }],
+        };
+        let bad_json = serde_json::to_string(&bad).expect("json");
+        assert!(matches!(
+            import_backup(&db, &bad_json),
+            Err(StorageError::EmptyId)
+        ));
+        assert_eq!(db.catalog().expect("preserved").len(), 1);
+    }
 }

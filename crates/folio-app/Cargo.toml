@@ -18,9 +18,10 @@ folio-sync = { path = "../folio-sync" }
 thiserror.workspace = true
 tracing.workspace = true
 dioxus = { version = "0.7.10", optional = true }
-image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png"] }
+image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
 getrandom = "0.2"
 url = "2"
+base64 = "0.22.1"
 
 [features]
 desktop = ["dep:dioxus", "dioxus/desktop"]

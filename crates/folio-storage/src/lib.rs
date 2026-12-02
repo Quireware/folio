@@ -37,6 +37,7 @@ pub use kavita::{
     KavitaDownloadRow, KavitaHomeRow, KavitaKeep, KavitaLibraryRow, KavitaMarkRow, KavitaMirror,
     KavitaNamedRow, KavitaOutboxRow, KavitaSeriesRow, KavitaVisible,
 };
+pub use library::{save_library_paths, IdMove, LIBRARY_PATHS_KEY};
 pub use notes::StoredAnnotation;
 pub use progress::{
     is_complete, land_before_stop, PendingReading, ProgressDebounce, ReadingProgress,
@@ -170,6 +171,9 @@ enum Job {
     Reading {
         book_id: String,
         reply: Sender<Result<Option<ReadingProgress>, StorageError>>,
+    },
+    Readings {
+        reply: Sender<Result<Vec<(String, ReadingProgress)>, StorageError>>,
     },
     StartSession {
         id: String,
@@ -422,6 +426,15 @@ impl Database {
             book_id: book_id.to_owned(),
             reply,
         })
+    }
+
+    /// Every saved reading position with its book id, in book id order, read in one job.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the writer cannot read.
+    pub fn readings(&self) -> Result<Vec<(String, ReadingProgress)>, StorageError> {
+        self.roundtrip(|reply| Job::Readings { reply })
     }
 
     /// Open a session. The write is committed before this returns.
@@ -728,6 +741,7 @@ fn writer(path: PathBuf, rx: Receiver<Job>, ready: Sender<Result<(), StorageErro
                 ),
             ),
             Job::Reading { book_id, reply } => answer(&reply, progress::reading(&conn, &book_id)),
+            Job::Readings { reply } => answer(&reply, progress::readings(&conn)),
             Job::StartSession {
                 id,
                 book_id,

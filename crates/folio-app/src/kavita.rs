@@ -964,8 +964,7 @@ where
                 acknowledge_kavita_progress(db, &row)?;
                 delivered = true;
             }
-            Err(_) if delivered => return Err(SessionError::Remote(ServerError::Transport)),
-            Err(_) => return Ok(false),
+            Err(error) => return Err(SessionError::Remote(error)),
         }
     }
     for row in kavita_marks(db, server_id)? {
@@ -975,8 +974,7 @@ where
                 acknowledge_kavita_mark(db, &row)?;
                 delivered = true;
             }
-            Err(_) if delivered => return Err(SessionError::Remote(ServerError::Transport)),
-            Err(_) => return Ok(false),
+            Err(error) => return Err(SessionError::Remote(error)),
         }
     }
     Ok(delivered)
@@ -1033,7 +1031,8 @@ pub struct DownloadPolicy {
     pub foreground: bool,
 }
 
-/// Fetch queued chapters into `root`. A metered network refuses. The catalog is not written.
+/// Fetch queued chapters for `server_id` into `root`. A metered network refuses.
+/// The catalog is not written.
 ///
 /// # Errors
 ///
@@ -1041,6 +1040,7 @@ pub struct DownloadPolicy {
 pub fn run_downloads(
     db: &folio_storage::Database,
     root: &Path,
+    server_id: &str,
     origin: &str,
     api_key: &str,
     kind_of: impl Fn(&str) -> Option<(String, i64)>,
@@ -1049,6 +1049,7 @@ pub fn run_downloads(
     run_kavita(
         db,
         root,
+        server_id,
         origin,
         policy.unmetered,
         policy.foreground,
@@ -1147,8 +1148,8 @@ fn store_chapter(
             let bytes =
                 execute(&request, allow_invalid_certs).map_err(|_| IoError::other("fetch"))?;
             let html = String::from_utf8(bytes).map_err(|_| IoError::other("utf8"))?;
-            fs::write(directory.join(format!("page-{page}.html")), &html)?;
             let sources = remote_image_sources(&html);
+            let mut replacements = Vec::with_capacity(sources.len());
             let mut images = 0u64;
             for (index, source) in sources.iter().enumerate() {
                 let Some(absolute) = absolute_url(origin, source) else {
@@ -1161,12 +1162,16 @@ fn store_chapter(
                 let image =
                     execute(&request, allow_invalid_certs).map_err(|_| IoError::other("fetch"))?;
                 let image_index = u64::try_from(index).unwrap_or(0);
+                let data_url = bytes_data_url(detected_image_name(&image), &image);
                 fs::write(
                     directory.join(format!("page-{page}-img-{image_index}")),
                     image,
                 )?;
+                replacements.push((source.as_str(), data_url));
                 images = images.saturating_add(1);
             }
+            let rewritten = inline_image_sources(&html, &replacements);
+            fs::write(directory.join(format!("page-{page}.html")), rewritten)?;
             let expected = u64::try_from(sources.len()).unwrap_or(0);
             stored.push((page, expected, images));
             lines.push_str(&format!("{page} {expected} {images}\n"));
@@ -1623,6 +1628,84 @@ pub fn download_root(files_dir: &Path) -> PathBuf {
     files_dir.join("kavita-downloads")
 }
 
+/// How a connection test obtains its Auth Key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProbeKey {
+    /// Use the key typed by the user in the form.
+    Typed(String),
+    /// Reuse the saved key for this server id (only when the target matches its saved origin).
+    Saved(String),
+}
+
+/// Resolve the target URL and key source for the Add Server "Test connection" button.
+///
+/// Never allows sending a saved Kavita Auth Key to a different origin or for a non-Kavita server.
+///
+/// # Errors
+///
+/// Returns a user-facing validation message when the URL or key is invalid or would leak a key.
+pub fn resolve_add_probe(
+    kind: &str,
+    url: &str,
+    secret: &str,
+    saved_kavita: Option<(&str, &str)>,
+) -> Result<(String, ProbeKey), &'static str> {
+    let valid_scheme = url.starts_with("http://") || url.starts_with("https://");
+    if !(url.is_empty() || valid_scheme) {
+        return Err("Type a URL that starts with http:// or https://.");
+    }
+    if !secret.is_empty() {
+        if kind != "kavita" {
+            return Err("Tap Kavita first.");
+        }
+        if !valid_scheme {
+            return Err("Type a URL that starts with http:// or https://.");
+        }
+        return Ok((url.to_owned(), ProbeKey::Typed(secret.to_owned())));
+    }
+    if url.is_empty() {
+        if let Some((saved_id, saved_url)) = saved_kavita {
+            return Ok((saved_url.to_owned(), ProbeKey::Saved(saved_id.to_owned())));
+        }
+        return Err("Type a URL that starts with http:// or https://.");
+    }
+    if kind != "kavita" {
+        return Err("Tap Kavita first.");
+    }
+    if let Some((saved_id, saved_url)) = saved_kavita {
+        if same_origin(saved_url, url) {
+            return Ok((url.to_owned(), ProbeKey::Saved(saved_id.to_owned())));
+        }
+    }
+    Err("The Auth Key is missing.")
+}
+
+/// Resolve the target URL and key source when testing an edited or existing Kavita server.
+///
+/// Reusing the saved Auth Key (`secret.is_empty()`) requires the target URL to share the saved
+/// server's origin so a URL edit never sends an old key to an unrelated host.
+///
+/// # Errors
+///
+/// Returns a user-facing validation message when the URL is invalid or crosses origins without a key.
+pub fn resolve_edit_probe(
+    url: &str,
+    secret: &str,
+    saved_id: &str,
+    saved_url: Option<&str>,
+) -> Result<(String, ProbeKey), &'static str> {
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err("Type a URL that starts with http:// or https://.");
+    }
+    if !secret.is_empty() {
+        return Ok((url.to_owned(), ProbeKey::Typed(secret.to_owned())));
+    }
+    if saved_url.is_some_and(|saved| same_origin(saved, url)) {
+        return Ok((url.to_owned(), ProbeKey::Saved(saved_id.to_owned())));
+    }
+    Err("Type the Auth Key to test a different server address.")
+}
+
 fn download_id(server_id: &str, chapter_id: i64) -> String {
     let mut id = String::from("kavita-");
     id.push_str(server_id);
@@ -1738,6 +1821,58 @@ fn remote_image_sources(html: &str) -> Vec<String> {
     sources
 }
 
+fn detected_image_name(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(b"\x89PNG") {
+        "image.png"
+    } else if bytes.starts_with(b"RIFF") {
+        "image.webp"
+    } else if bytes.starts_with(b"GIF8") {
+        "image.gif"
+    } else {
+        "image.jpg"
+    }
+}
+
+fn inline_image_sources(html: &str, replacements: &[(&str, String)]) -> String {
+    if replacements.is_empty() {
+        return html.to_owned();
+    }
+    let mut out = String::with_capacity(html.len());
+    let bytes = html.as_bytes();
+    let folded = html.to_ascii_lowercase();
+    let mut cursor = 0usize;
+    let mut index = 0usize;
+    let mut next_replacement = 0usize;
+    while index < bytes.len() && next_replacement < replacements.len() {
+        let Some(relative) = folded.get(index..).and_then(|rest| rest.find("src=")) else {
+            break;
+        };
+        index = index.saturating_add(relative).saturating_add(4);
+        let quote = bytes.get(index).copied();
+        if !matches!(quote, Some(b'"' | b'\'')) {
+            continue;
+        }
+        index = index.saturating_add(1);
+        let start = index;
+        while index < bytes.len() && bytes.get(index) != quote.as_ref() {
+            index = index.saturating_add(1);
+        }
+        let value = &html[start..index];
+        if value.starts_with("data:") || value.is_empty() {
+            continue;
+        }
+        if value == replacements[next_replacement].0 {
+            out.push_str(&html[cursor..start]);
+            out.push_str(&replacements[next_replacement].1);
+            cursor = index;
+            next_replacement = next_replacement.saturating_add(1);
+        }
+        index = index.saturating_add(1);
+    }
+    out.push_str(&html[cursor..]);
+    out
+}
+
 fn absolute_url(origin: &str, source: &str) -> Option<String> {
     if source.starts_with("http://") || source.starts_with("https://") {
         return Some(source.to_owned());
@@ -1799,6 +1934,14 @@ pub fn list_page(total: usize, index: usize, size: usize) -> ListPage {
         end,
         total,
     }
+}
+
+/// Page index after turning `delta` pages from the page that [`list_page`] shows for `index`,
+/// so a list that shrank under a stale index turns from the page on screen. The result may lie
+/// past the last page; `list_page` clamps it when the page is drawn.
+pub fn turn_page(total: usize, index: usize, size: usize, delta: i64) -> usize {
+    let shown = i64::try_from(list_page(total, index, size).index).unwrap_or(i64::MAX);
+    usize::try_from(shown.saturating_add(delta)).unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -2210,8 +2353,16 @@ mod tests {
         let kept = push_with(&db, &id, "http://192.168.1.20:5000", "raw-api-key", |_| {
             Err(ServerError::Transport)
         })
-        .expect("push");
-        assert!(!kept);
+        .expect_err("failed push returns error");
+        assert!(matches!(kept, SessionError::Remote(ServerError::Transport)));
+        let refused = push_with(&db, &id, "http://192.168.1.20:5000", "raw-api-key", |_| {
+            Err(ServerError::Refused)
+        })
+        .expect_err("refused push returns Refused");
+        assert!(matches!(
+            refused,
+            SessionError::Remote(ServerError::Refused)
+        ));
         assert!(kavita_pending(&db, &id, 9).expect("pending").is_some());
         pull_progress(&db, &id, 9, "page:1", 1).expect("pull");
         assert_eq!(
@@ -2846,6 +2997,14 @@ mod tests {
     }
 
     #[test]
+    fn turn_page_moves_from_the_page_shown() {
+        assert_eq!(super::turn_page(80, 599, 40, -1), 0);
+        assert_eq!(super::turn_page(80, 0, 40, 1), 1);
+        assert_eq!(super::turn_page(80, 0, 40, -1), 0);
+        assert_eq!(super::turn_page(0, 7, 40, 1), 1);
+    }
+
+    #[test]
     fn list_page_clamps_the_index_and_slices_the_list() {
         let first = super::list_page(13782, 0, 40);
         assert_eq!(
@@ -2864,5 +3023,72 @@ mod tests {
             (exact.index, exact.pages, exact.start, exact.end),
             (1, 2, 40, 80)
         );
+    }
+
+    #[test]
+    fn probe_resolution_refuses_sending_saved_key_to_different_origin() {
+        let saved = Some(("srv-1", "https://kavita.example:5000"));
+        assert!(super::resolve_add_probe("opds", "http://other.example:8080", "", saved).is_err());
+        assert!(
+            super::resolve_add_probe("kavita", "http://other.example:5000", "", saved).is_err()
+        );
+        assert!(
+            super::resolve_add_probe("kavita", "http://kavita.example:5000", "", saved).is_err()
+        );
+        assert_eq!(
+            super::resolve_add_probe("kavita", "", "", saved),
+            Ok((
+                "https://kavita.example:5000".to_owned(),
+                super::ProbeKey::Saved("srv-1".to_owned())
+            ))
+        );
+        assert_eq!(
+            super::resolve_add_probe("kavita", "https://kavita.example:5000/sub", "", saved),
+            Ok((
+                "https://kavita.example:5000/sub".to_owned(),
+                super::ProbeKey::Saved("srv-1".to_owned())
+            ))
+        );
+        assert!(super::resolve_edit_probe(
+            "http://evil.example:5000",
+            "",
+            "srv-1",
+            Some("https://kavita.example:5000")
+        )
+        .is_err());
+        assert_eq!(
+            super::resolve_edit_probe(
+                "http://evil.example:5000",
+                "new-key",
+                "srv-1",
+                Some("https://kavita.example:5000")
+            ),
+            Ok((
+                "http://evil.example:5000".to_owned(),
+                super::ProbeKey::Typed("new-key".to_owned())
+            ))
+        );
+    }
+
+    #[test]
+    fn inline_image_sources_rewrites_remote_src_to_data_url() {
+        let html =
+            r#"<p>Hi</p><img src="/api/book/1/img.png"><img src="https://kavita.test/2.jpg">"#;
+        let rewritten = super::inline_image_sources(
+            html,
+            &[
+                (
+                    "/api/book/1/img.png",
+                    "data:image/png;base64,AA==".to_owned(),
+                ),
+                (
+                    "https://kavita.test/2.jpg",
+                    "data:image/jpeg;base64,BB==".to_owned(),
+                ),
+            ],
+        );
+        assert!(rewritten.contains("src=\"data:image/png;base64,AA==\""));
+        assert!(rewritten.contains("src=\"data:image/jpeg;base64,BB==\""));
+        assert!(!rewritten.contains("/api/book/1/img.png"));
     }
 }

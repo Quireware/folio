@@ -295,6 +295,49 @@ fn cbr_reads_stored_pngs_without_unrar() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+#[test]
+fn epub_chapter_images_resolve_relative_to_chapter_path() -> Result<(), Box<dyn Error>> {
+    let files: Vec<(&str, &[u8], bool)> = vec![
+        ("mimetype", b"application/epub+zip", true),
+        (
+            "META-INF/container.xml",
+            br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#,
+            false,
+        ),
+        (
+            "OEBPS/content.opf",
+            br#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Nested</dc:title></metadata><manifest><item id="c1" href="Text/ch1.xhtml" media-type="application/xhtml+xml"/><item id="c2" href="Text/ch2.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/><itemref idref="c2"/></spine></package>"#,
+            false,
+        ),
+        (
+            "OEBPS/Text/ch1.xhtml",
+            br#"<html><body><img src="../Images/fig.png"/></body></html>"#,
+            false,
+        ),
+        (
+            "OEBPS/Text/ch2.xhtml",
+            br#"<html><body><img src="local.png"/></body></html>"#,
+            false,
+        ),
+        ("OEBPS/Images/fig.png", b"fig-bytes", false),
+        ("OEBPS/Text/local.png", b"local-bytes", false),
+    ];
+    let bytes = zip_named(&files)?;
+    let mut source = SliceSource::new(&bytes);
+    let book = open_epub(&mut source)?;
+    assert_eq!(book.chapters.len(), 2);
+    assert_eq!(
+        book.chapters[0].image.as_ref().map(|p| p.bytes.as_slice()),
+        Some(b"fig-bytes".as_slice())
+    );
+    assert_eq!(
+        book.chapters[1].image.as_ref().map(|p| p.bytes.as_slice()),
+        Some(b"local-bytes".as_slice())
+    );
+    assert_eq!(book.cover.as_deref(), Some(b"fig-bytes".as_slice()));
+    Ok(())
+}
+
 fn stored_cbr(files: &[(&str, &[u8])]) -> Vec<u8> {
     let mut writer = rar_codec::ArchiveBuilder::new();
     for (name, bytes) in files {

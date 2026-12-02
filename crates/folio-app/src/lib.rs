@@ -1,11 +1,14 @@
 //! folio application library.
 #![deny(missing_docs)]
 
+pub mod catalogue;
 #[cfg(any(test, feature = "desktop", feature = "mobile"))]
 mod covers;
+pub mod folder_tree;
 pub mod history;
 pub mod kavita;
 pub mod library;
+pub mod library_paths;
 #[cfg(any(test, feature = "desktop", feature = "mobile"))]
 mod paginate;
 pub mod reader;

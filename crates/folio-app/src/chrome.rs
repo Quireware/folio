@@ -50,16 +50,18 @@ mod tests {
         &rest[..end]
     }
 
-    const UI_SOURCES: [(&str, &str); 6] = [
+    const UI_SOURCES: [(&str, &str); 8] = [
         ("ui/mod.rs", include_str!("ui/mod.rs")),
         ("ui/library.rs", include_str!("ui/library.rs")),
         ("ui/places.rs", include_str!("ui/places.rs")),
         ("ui/kavita.rs", include_str!("ui/kavita.rs")),
         ("ui/reading.rs", include_str!("ui/reading.rs")),
         ("ui/icons.rs", include_str!("ui/icons.rs")),
+        ("ui/folders.rs", include_str!("ui/folders.rs")),
+        ("ui/folder_view.rs", include_str!("ui/folder_view.rs")),
     ];
 
-    const COMPONENT_CLASSES: [&str; 62] = [
+    const COMPONENT_CLASSES: [&str; 63] = [
         "f-app",
         "f-h1",
         "f-h2",
@@ -109,6 +111,7 @@ mod tests {
         "f-progress",
         "f-progress__fill",
         "f-chips",
+        "f-chips--wrap",
         "f-chip",
         "f-tiles",
         "f-tile",
@@ -325,6 +328,16 @@ mod tests {
     #[test]
     fn icons_rs_has_no_colour_literals() {
         assert_no_colours("ui/icons.rs");
+    }
+
+    #[test]
+    fn folders_rs_has_no_colour_literals() {
+        assert_no_colours("ui/folders.rs");
+    }
+
+    #[test]
+    fn folder_view_rs_has_no_colour_literals() {
+        assert_no_colours("ui/folder_view.rs");
     }
 
     #[test]

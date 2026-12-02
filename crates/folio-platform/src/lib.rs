@@ -13,9 +13,9 @@ pub use android::{
     CursorDocument, DocumentCursor, ExternalSdRoot, KeyLayout, ReaderCommand, ResolvedTheme,
     ServiceGate, SystemPalette, WidgetSnapshot,
 };
-pub use desktop::list_directory;
+pub use desktop::{list_directory, list_directory_partial};
 pub use grant::{GrantStore, TreeGrant};
-pub use list::{CursorListing, ListedPath};
+pub use list::{CursorListing, ListedPath, PartialListing};
 pub use secret::{SecretError, SecretStore};
 pub use stage::{stage_unseekable, PlatformError, StagedSource};
 

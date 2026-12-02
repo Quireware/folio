@@ -39,7 +39,7 @@ pub fn open_epub(source: &mut dyn SeekableSource) -> Result<Publication, FormatE
     for (_idref, href) in spine_hrefs(&opf)? {
         let path = join_opf_href(&rootfile, &href)?;
         let html = entry_text(&entries, &path)?;
-        let image = chapter_image(&entries, &rootfile, &html);
+        let image = chapter_image(&entries, &path, &html);
         chapters.push(crate::Chapter {
             href: path,
             html: strip_chapter_html(&html),
@@ -74,7 +74,12 @@ fn entry_text(entries: &[crate::archive::ZipEntry], name: &str) -> Result<String
 fn join_opf_href(opf_path: &str, href: &str) -> Result<String, FormatError> {
     let href = href.split(['#', '?']).next().unwrap_or(href);
     let href = percent_decode(href);
-    if entry_escapes(&href) {
+    if href.is_empty()
+        || href.starts_with('/')
+        || href.starts_with('\\')
+        || href.contains('\0')
+        || href.as_bytes().get(1) == Some(&b':')
+    {
         return Err(FormatError::PathEscape);
     }
     let opf_path = percent_decode(opf_path);
@@ -102,7 +107,11 @@ fn join_opf_href(opf_path: &str, href: &str) -> Result<String, FormatError> {
         }
         parts.push(part.to_owned());
     }
-    Ok(parts.join("/"))
+    let resolved = parts.join("/");
+    if entry_escapes(&resolved) {
+        return Err(FormatError::PathEscape);
+    }
+    Ok(resolved)
 }
 
 fn find_entry<'a>(

@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use folio_core::FileType;
 use folio_formats::bind_pdfium;
 use folio_library::{
-    cover_cache_path, identify, open_listed, scan_directory, scan_listing, ScanDepth, ScanError,
-    ScanRequest,
+    cover_cache_path, cover_file_name, identify, legacy_cover_cache_path, open_listed,
+    scan_directory, scan_listing, scan_listing_reporting, ScanDepth, ScanError, ScanRequest,
 };
 use folio_platform::list_directory;
 use folio_storage::{CatalogItem, Database};
@@ -434,6 +434,88 @@ fn missing_cover_cache_reopens_that_row_only() -> Result<(), Box<dyn Error>> {
     assert_eq!(after.fingerprint, before.fingerprint);
     assert_eq!(after.label, before.label);
     assert!(cover_cache_path(&fixture.covers, "Gallery").is_file());
+    Ok(())
+}
+
+#[test]
+fn cover_names_stay_short_for_long_ids() {
+    let dir = Path::new("/covers");
+    let long = format!(
+        "/storage/emulated/0/{}book.epub",
+        "a-long-series-folder/".repeat(12)
+    );
+    assert!(long.len() > 200);
+    let name_length = cover_cache_path(dir, &long)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::len);
+    assert_eq!(name_length, Some(70));
+    assert_ne!(cover_cache_path(dir, "a"), cover_cache_path(dir, "b"));
+    assert_eq!(
+        legacy_cover_cache_path(dir, "Books"),
+        dir.join("426f6f6b73.cover")
+    );
+}
+
+#[test]
+fn cover_file_name_is_the_digest_name_the_cache_uses() {
+    let dir = Path::new("/covers");
+    let id = "/storage/emulated/0/Books/Hello.epub";
+    let name = cover_file_name(id);
+    assert_eq!(name.len(), 70);
+    assert!(name.ends_with(".cover"));
+    assert!(name[..64]
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)));
+    assert_eq!(cover_cache_path(dir, id), dir.join(&name));
+}
+
+#[test]
+fn incomplete_listing_reports_the_ids_it_saw() -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new()?;
+    write_pair(&fixture.root)?;
+    let db = fixture.db()?;
+    let entries = list_directory(&fixture.root)?;
+    let cancel = AtomicBool::new(false);
+    let outcome = scan_listing(
+        &db,
+        &ScanRequest {
+            entries: &entries,
+            complete: false,
+            cover_dir: &fixture.covers,
+            cancel: &cancel,
+            depth: ScanDepth::Identity,
+        },
+        &mut |_| None,
+        &mut |_, _| Err(ScanError::Escape),
+    )?;
+    let seen = outcome.seen.iter().map(String::as_str).collect::<Vec<_>>();
+    assert_eq!(seen, ["Dock Seven/issue.cbz", "Gallery"]);
+    Ok(())
+}
+
+#[test]
+fn reporting_scan_counts_the_books_it_adds() -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new()?;
+    write_pair(&fixture.root)?;
+    let db = fixture.db()?;
+    let entries = list_directory(&fixture.root)?;
+    let cancel = AtomicBool::new(false);
+    let mut steps = Vec::new();
+    scan_listing_reporting(
+        &db,
+        &ScanRequest {
+            entries: &entries,
+            complete: false,
+            cover_dir: &fixture.covers,
+            cancel: &cancel,
+            depth: ScanDepth::Identity,
+        },
+        &mut |_| None,
+        &mut |_, _| Err(ScanError::Escape),
+        &mut |done, total| steps.push((done, total)),
+    )?;
+    assert_eq!(steps, [(1, 2), (2, 2)]);
     Ok(())
 }
 

@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
 use dioxus::prelude::*;
 use folio_formats::{render_pdf_png, sanitize_kavita_html};
@@ -101,14 +102,29 @@ pub(super) struct RemoteRead {
     pub(super) title: String,
     pub(super) kind: String,
     pub(super) page: i64,
+    pub(super) last_loaded_page: Option<i64>,
     pub(super) page_count: i64,
     pub(super) body: String,
     pub(super) html: bool,
     pub(super) failed: bool,
-    pub(super) pdf: Option<Vec<u8>>,
+    pub(super) pdf: Option<Arc<[u8]>>,
 }
 
 impl KavitaView {
+    pub(super) fn switch_server(&mut self, server_id: String) {
+        if self.server_id == server_id {
+            return;
+        }
+        self.server_id = server_id;
+        self.covers.clear();
+        self.library_filter = 0;
+        self.format_filter.clear();
+        self.page = 0;
+        self.detail = 0;
+        self.chapters.clear();
+        self.named.clear();
+    }
+
     fn detail_title(&self) -> String {
         self.series
             .iter()
@@ -140,7 +156,7 @@ pub(super) fn activate_kavita(mut model: ModelSignal) {
     {
         let mut guard = model.write();
         guard.kavita.on = true;
-        guard.kavita.server_id = id.clone();
+        guard.kavita.switch_server(id.clone());
         guard.kavita.panel = "home".to_owned();
     }
     if id.is_empty() {
@@ -345,16 +361,17 @@ pub(super) fn remote_reading(model: ModelSignal) -> Element {
 pub(super) fn close_remote(mut model: ModelSignal) {
     let progress = {
         let guard = model.read();
-        guard.remote.as_ref().map(|remote| {
-            (
+        guard.remote.as_ref().and_then(|remote| {
+            let page = remote.last_loaded_page?;
+            Some((
                 remote.server_id.clone(),
                 remote.series_id,
                 remote.volume_id,
                 remote.library_id,
                 remote.chapter_id,
-                remote.page,
+                page,
                 remote.page_count,
-            )
+            ))
         })
     };
     {
@@ -615,40 +632,9 @@ fn series_panel(model: ModelSignal, shelf: ShelfPage) -> Element {
         if shown.is_empty() {
             p { class: "f-empty", "No series in this list." }
         } else {
-            {pager(model, page)}
+            {super::pager(model, page, turn_series_page)}
             {series_cards(model, shown)}
-            {pager(model, page)}
-        }
-    }
-}
-
-fn pager(model: ModelSignal, page: ListPage) -> Element {
-    if page.pages < 2 {
-        return rsx! {};
-    }
-    let label = format!(
-        "{}–{} of {}",
-        page.start.saturating_add(1),
-        page.end,
-        page.total
-    );
-    let last = page.index.saturating_add(1) >= page.pages;
-    rsx! {
-        div {
-            class: "f-chips",
-            button {
-                class: "f-chip",
-                disabled: page.index == 0,
-                onclick: move |_| turn_series_page(model, -1),
-                "Previous"
-            }
-            p { class: "f-meta", "{label}" }
-            button {
-                class: "f-chip",
-                disabled: last,
-                onclick: move |_| turn_series_page(model, 1),
-                "Next"
-            }
+            {super::pager(model, page, turn_series_page)}
         }
     }
 }
@@ -796,7 +782,9 @@ fn bookmarks_panel(model: ModelSignal) -> Element {
                     button {
                         key: "{row.bookmark_id}",
                         class: "f-btn f-btn--block",
-                        onclick: move |_| open_chapter_page(model, row.chapter_id, row.page),
+                        onclick: move |_| {
+                            open_chapter_page(model, Some(row.series_id), row.chapter_id, row.page)
+                        },
                         "Page {row.page} in chapter {row.chapter_id}"
                     }
                 }
@@ -1124,7 +1112,7 @@ fn open_series(mut model: ModelSignal, series_id: i64) {
 }
 
 fn open_chapter(model: ModelSignal, chapter_id: i64) {
-    open_chapter_page(model, chapter_id, -1);
+    open_chapter_page(model, None, chapter_id, -1);
 }
 
 fn volumes_offline(error: &SessionError) -> bool {
@@ -1138,7 +1126,12 @@ fn volumes_offline(error: &SessionError) -> bool {
     )
 }
 
-fn open_chapter_page(mut model: ModelSignal, chapter_id: i64, saved_page: i64) {
+fn open_chapter_page(
+    mut model: ModelSignal,
+    series_hint: Option<i64>,
+    chapter_id: i64,
+    saved_page: i64,
+) {
     let opened = {
         let guard = model.read();
         let chapter = guard
@@ -1148,18 +1141,19 @@ fn open_chapter_page(mut model: ModelSignal, chapter_id: i64, saved_page: i64) {
             .find(|row| row.chapter_id == chapter_id)
             .cloned();
         let server_id = guard.kavita.server_id.clone();
-        let series = chapter.as_ref().and_then(|chapter| {
+        let target_series_id = chapter.as_ref().map(|row| row.series_id).or(series_hint);
+        let series = target_series_id.and_then(|sid| {
             guard
                 .kavita
                 .series
                 .iter()
-                .find(|row| row.series_id == chapter.series_id)
+                .find(|row| row.series_id == sid)
                 .cloned()
         });
-        (server_id, chapter, series)
+        (server_id, target_series_id, chapter, series)
     };
-    let (server_id, chapter, series) = opened;
-    let Some(chapter) = chapter else {
+    let (server_id, target_series_id, cached_chapter, series) = opened;
+    let Some(series_id) = target_series_id else {
         model.write().status = "That chapter is not in the mirror.".to_owned();
         return;
     };
@@ -1169,11 +1163,6 @@ fn open_chapter_page(mut model: ModelSignal, chapter_id: i64, saved_page: i64) {
         .unwrap_or_else(|| "image".to_owned());
     let library_id = series.as_ref().map(|row| row.library_id).unwrap_or(0);
     let page = if saved_page >= 0 { saved_page } else { 0 };
-    let series_id = chapter.series_id;
-    let volume_id = chapter.volume_id;
-    let title = chapter.name.clone();
-    let page_count = chapter.pages.max(1);
-    let pages = chapter.pages;
     std::thread::spawn(move || {
         let files = app_files_dir();
         let outcome = (|| {
@@ -1189,6 +1178,11 @@ fn open_chapter_page(mut model: ModelSignal, chapter_id: i64, saved_page: i64) {
                 series_id,
             )
         })();
+        let resolved_chapter = database()
+            .ok()
+            .and_then(|db| visible_kavita_chapters(db, &server_id, series_id).ok())
+            .and_then(|rows| rows.into_iter().find(|row| row.chapter_id == chapter_id))
+            .or(cached_chapter);
         match outcome {
             Ok(()) => {}
             Err(SessionError::Hidden) => {
@@ -1197,6 +1191,7 @@ fn open_chapter_page(mut model: ModelSignal, chapter_id: i64, saved_page: i64) {
                 return;
             }
             Err(error) => {
+                let pages = resolved_chapter.as_ref().map(|row| row.pages).unwrap_or(0);
                 let complete = directory_complete(
                     &chapter_directory(&download_root(&files), &server_id, chapter_id),
                     pages,
@@ -1207,6 +1202,13 @@ fn open_chapter_page(mut model: ModelSignal, chapter_id: i64, saved_page: i64) {
                 }
             }
         }
+        let Some(chapter) = resolved_chapter else {
+            model.write().status = "That chapter is not in the mirror.".to_owned();
+            return;
+        };
+        let volume_id = chapter.volume_id;
+        let title = chapter.name;
+        let page_count = chapter.pages.max(1);
         {
             let mut guard = model.write();
             guard.remote_epoch = guard.remote_epoch.saturating_add(1);
@@ -1221,6 +1223,7 @@ fn open_chapter_page(mut model: ModelSignal, chapter_id: i64, saved_page: i64) {
                 title,
                 kind: kind.clone(),
                 page,
+                last_loaded_page: None,
                 page_count,
                 body: String::new(),
                 html: kind == "epub",
@@ -1250,11 +1253,12 @@ fn show_page(mut model: ModelSignal, page: i64) {
             remote.chapter_id,
             remote.page_count,
             page,
+            remote.pdf.clone(),
         )
     };
-    let (epoch, server_id, kind, chapter_id, page_count, page) = request;
+    let (epoch, server_id, kind, chapter_id, page_count, page, cached_pdf) = request;
     std::thread::spawn(move || {
-        let result = load_page_body(&server_id, &kind, chapter_id, page, page_count);
+        let result = load_page_body(&server_id, &kind, chapter_id, page, page_count, cached_pdf);
         let mut guard = model.write();
         if guard.remote_epoch != epoch {
             return;
@@ -1268,11 +1272,13 @@ fn show_page(mut model: ModelSignal, page: i64) {
                 remote.html = loaded.html;
                 remote.pdf = loaded.pdf;
                 remote.failed = false;
+                remote.last_loaded_page = Some(page);
                 guard.status.clear();
             }
             Err(error) => {
                 remote.failed = true;
                 guard.status = error.to_string();
+                return;
             }
         }
         let progress = guard.remote.as_ref().map(|remote| {
@@ -1282,7 +1288,7 @@ fn show_page(mut model: ModelSignal, page: i64) {
                 remote.volume_id,
                 remote.library_id,
                 remote.chapter_id,
-                remote.page,
+                page,
                 remote.page_count,
             )
         });
@@ -1313,7 +1319,7 @@ fn show_page(mut model: ModelSignal, page: i64) {
 struct LoadedPage {
     body: String,
     html: bool,
-    pdf: Option<Vec<u8>>,
+    pdf: Option<Arc<[u8]>>,
 }
 
 fn load_page_body(
@@ -1322,7 +1328,13 @@ fn load_page_body(
     chapter_id: i64,
     page: i64,
     page_count: i64,
+    cached_pdf: Option<Arc<[u8]>>,
 ) -> Result<LoadedPage, SessionError> {
+    if kind == "pdf" {
+        if let Some(pdf) = cached_pdf {
+            return paint_pdf(pdf, page);
+        }
+    }
     let directory = chapter_directory(&download_root(&app_files_dir()), server_id, chapter_id);
     let downloaded = directory_complete(&directory, page_count);
     if downloaded {
@@ -1338,6 +1350,16 @@ fn page_from_disk(directory: &Path, kind: &str, page: i64) -> Result<LoadedPage,
     paint_bytes(kind, page, bytes)
 }
 
+fn paint_pdf(pdf: Arc<[u8]>, page: i64) -> Result<LoadedPage, SessionError> {
+    let index = usize::try_from(page).map_err(|_| SessionError::Number)?;
+    let png = render_pdf_png(&pdf, index)?;
+    Ok(LoadedPage {
+        body: page_data_url("page.png", &png),
+        html: false,
+        pdf: Some(pdf),
+    })
+}
+
 fn paint_bytes(kind: &str, page: i64, bytes: Vec<u8>) -> Result<LoadedPage, SessionError> {
     if kind == "epub" {
         let html = String::from_utf8(bytes).map_err(|_| SessionError::Server)?;
@@ -1347,13 +1369,7 @@ fn paint_bytes(kind: &str, page: i64, bytes: Vec<u8>) -> Result<LoadedPage, Sess
             pdf: None,
         })
     } else if kind == "pdf" {
-        let index = usize::try_from(page).map_err(|_| SessionError::Number)?;
-        let png = render_pdf_png(&bytes, index)?;
-        Ok(LoadedPage {
-            body: page_data_url("page.png", &png),
-            html: false,
-            pdf: Some(bytes),
-        })
+        paint_pdf(Arc::<[u8]>::from(bytes), page)
     } else {
         Ok(LoadedPage {
             body: page_data_url(image_name(&bytes), &bytes),
@@ -1408,16 +1424,18 @@ fn queue_and_run(mut model: ModelSignal, chapter_id: i64) {
             needle.push_str(&server_id);
             needle.push('-');
             needle.push_str(&chapter_id.to_string());
+            let chapters = visible_kavita_chapters_for(db, &server_id)?;
             run_downloads(
                 db,
                 &root,
+                &server_id,
                 &base,
                 &key,
                 |id| {
                     if id == needle {
                         Some((kind.clone(), pages))
                     } else {
-                        None
+                        chapter_kind(id, &chapters)
                     }
                 },
                 DownloadPolicy {
@@ -1447,6 +1465,7 @@ fn run_queue(mut model: ModelSignal) {
             run_downloads(
                 db,
                 &download_root(&app_files_dir()),
+                &server_id,
                 &base,
                 &key,
                 |id| chapter_kind(id, &chapters),
@@ -1820,8 +1839,10 @@ fn fetch_covers(mut model: ModelSignal) {
                 })
                 .collect::<Vec<_>>();
             let mut guard = model.write();
-            for (id, url) in fetched {
-                guard.kavita.covers.insert(id, url);
+            if guard.kavita.server_id == server_id {
+                for (id, url) in fetched {
+                    guard.kavita.covers.insert(id, url);
+                }
             }
         }
     });
@@ -1833,7 +1854,6 @@ fn sync_accounts_now() -> Result<String, SessionError> {
     let mut delivered = false;
     let mut push_failed = false;
     let mut fetch_error = None;
-    let mut fetched = false;
     let mut saw_kavita = false;
     let mut gaps = Vec::new();
     for server in servers(db)? {
@@ -1865,17 +1885,12 @@ fn sync_accounts_now() -> Result<String, SessionError> {
             allow,
         ) {
             Ok(found) => {
-                fetched = true;
                 gaps.extend(found.note());
             }
             Err(error) => fetch_error = Some(connection_failure(&error)),
         }
     }
-    let failure = if fetched {
-        None
-    } else {
-        fetch_error.as_deref()
-    };
+    let failure = fetch_error.as_deref();
     let gap_note = (!gaps.is_empty()).then(|| gaps.join(" "));
     Ok(refresh_status(
         saw_kavita,

@@ -1,30 +1,54 @@
-//! Library home: the mark and source switch, a search field, then shelves of covers.
+//! Library home: the mark and the Shelf, Folders and Kavita switch, a search field, then the
+//! Kavita panel, the Folders view, or the Shelf (the Continue reading row and a paged grid
+//! of the catalogue or of the search results).
+
+use std::collections::BTreeSet;
 
 use dioxus::prelude::*;
-use folio_storage::CatalogItem;
 
-use crate::shell::{home_shelves, progress_line, search_local, SearchRow, ShelfProgress};
+use crate::catalogue::Catalogue;
+use crate::covers::{cover_src, Cover};
+use crate::shell::{continue_reading, progress_line, ShelfProgress};
 
+use super::folder_view::folder_screen;
 use super::icons::{quire_mark, search_icon};
 use super::kavita::{activate_kavita, kavita_screen};
-use super::{open_book, pressed, title_of, ModelSignal};
+use super::{
+    open_book, pager, pressed, set_query, show_local, shown_page, turn_shelf_page, LocalView,
+    ModelSignal, NO_FOLDERS,
+};
 
-pub(super) fn library_screen(mut model: ModelSignal) -> Element {
+pub(super) fn library_screen(model: ModelSignal) -> Element {
     let status = model.read().status.clone();
     let query = model.read().query.clone();
     let kavita_on = model.read().kavita.on;
-    let items = model.read().items.clone();
-    let progress = model.read().progress.clone();
-    let rows = search_rows(&items);
-    let matches = search_local(&rows, &query)
-        .into_iter()
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
-    let ids = items.iter().map(|item| item.id.clone()).collect::<Vec<_>>();
-    let shelves = home_shelves(&progress, &ids)
-        .into_iter()
-        .filter(|shelf| shelf.name != "recently-read" && !shelf.book_ids.is_empty())
-        .collect::<Vec<_>>();
+    let view = model.read().local_view;
+    let shelf = !kavita_on && view == LocalView::Shelf;
+    let folders = !kavita_on && view == LocalView::Folders;
+    // clone: an Arc, so the render shares the rows rather than copying them
+    let catalogue = model.read().catalogue.clone();
+    let (page, shown) = shown_page(&model.read());
+    let continuing = if query.is_empty() && view == LocalView::Shelf {
+        continue_reading(&model.read().progress)
+    } else {
+        Vec::new()
+    };
+    let scanning = model.read().scanning;
+    let no_folders = model.read().library_paths.is_empty();
+    let empty = if no_folders && !scanning {
+        NO_FOLDERS
+    } else {
+        "No books in your library folders."
+    };
+    let stored = {
+        let guard = model.read();
+        shown
+            .iter()
+            .chain(continuing.iter().map(|row| &row.book_id))
+            .filter(|id| guard.covers.get(id.as_str()) == Some(&Cover::Stored))
+            .cloned()
+            .collect::<BTreeSet<_>>()
+    };
     rsx! {
         main {
             header {
@@ -42,9 +66,15 @@ pub(super) fn library_screen(mut model: ModelSignal) -> Element {
                     class: "f-seg f-gap-top",
                     button {
                         class: "f-seg__item",
-                        aria_pressed: pressed(!kavita_on),
-                        onclick: move |_| model.write().kavita.on = false,
+                        aria_pressed: pressed(shelf),
+                        onclick: move |_| show_local(model, LocalView::Shelf),
                         "Shelf"
+                    }
+                    button {
+                        class: "f-seg__item",
+                        aria_pressed: pressed(folders),
+                        onclick: move |_| show_local(model, LocalView::Folders),
+                        "Folders"
                     }
                     button {
                         class: "f-seg__item",
@@ -60,65 +90,71 @@ pub(super) fn library_screen(mut model: ModelSignal) -> Element {
                         class: "f-input",
                         value: "{query}",
                         placeholder: "Search",
-                        oninput: move |event| model.write().query = event.value(),
+                        oninput: move |event| set_query(model, event.value()),
                     }
                 }
             }
             if kavita_on {
                 {kavita_screen(model)}
+            } else if folders {
+                {folder_screen(model, &catalogue, page, shown, &stored)}
             } else if !query.is_empty() {
-                if matches.is_empty() {
+                if shown.is_empty() {
                     p { class: "f-empty", "No matches." }
                 } else {
-                    {cover_grid(model, &items, matches)}
+                    {pager(model, page, turn_shelf_page)}
+                    {cover_grid(model, &catalogue, shown, &stored)}
+                    {pager(model, page, turn_shelf_page)}
                 }
-            } else if items.is_empty() {
-                p { class: "f-empty", "No books in Books, Articles, Kids, Download, or Documents." }
+            } else if catalogue.is_empty() {
+                p { class: "f-empty", "{empty}" }
             } else {
-                for shelf in shelves {
-                    {shelf_section(model, &items, &progress, shelf.name, shelf.book_ids)}
+                if !continuing.is_empty() {
+                    {continue_row(model, &catalogue, continuing, &stored)}
+                }
+                section {
+                    h2 { class: "f-h2", "Library" }
+                    {pager(model, page, turn_shelf_page)}
+                    {cover_grid(model, &catalogue, shown, &stored)}
+                    {pager(model, page, turn_shelf_page)}
                 }
             }
         }
     }
 }
 
-fn shelf_section(
+fn continue_row(
     model: ModelSignal,
-    items: &[CatalogItem],
-    progress: &[ShelfProgress],
-    name: &str,
-    ids: Vec<String>,
+    catalogue: &Catalogue,
+    rows: Vec<ShelfProgress>,
+    stored: &BTreeSet<String>,
 ) -> Element {
-    if name == "continue-reading" {
-        let cards = ids
-            .into_iter()
-            .map(|id| continue_card(model, items, progress, id))
-            .collect::<Vec<_>>();
-        return rsx! {
-            section {
-                h2 { class: "f-h2", "Continue reading" }
-                div {
-                    class: "f-row",
-                    for card in cards {
-                        {card}
-                    }
-                }
-            }
-        };
-    }
+    let cards = rows
+        .into_iter()
+        .map(|row| continue_card(model, catalogue, row, stored))
+        .collect::<Vec<_>>();
     rsx! {
         section {
-            h2 { class: "f-h2", "Library" }
-            {cover_grid(model, items, by_title(items, ids))}
+            h2 { class: "f-h2", "Continue reading" }
+            div {
+                class: "f-row",
+                for card in cards {
+                    {card}
+                }
+            }
         }
     }
 }
 
-fn cover_grid(model: ModelSignal, items: &[CatalogItem], ids: Vec<String>) -> Element {
+pub(super) fn cover_grid(
+    model: ModelSignal,
+    catalogue: &Catalogue,
+    ids: Vec<String>,
+    stored: &BTreeSet<String>,
+) -> Element {
     let cards = ids
         .into_iter()
-        .map(|id| book_card(model, items, id))
+        .map(|id| book_card(model, catalogue, id, stored))
         .collect::<Vec<_>>();
     rsx! {
         div {
@@ -130,10 +166,15 @@ fn cover_grid(model: ModelSignal, items: &[CatalogItem], ids: Vec<String>) -> El
     }
 }
 
-fn book_card(model: ModelSignal, items: &[CatalogItem], id: String) -> Element {
-    let title = title_of(items, &id);
-    let kind = kind_label(items, &id);
-    let cover = cover_url(model, &id);
+fn book_card(
+    model: ModelSignal,
+    catalogue: &Catalogue,
+    id: String,
+    stored: &BTreeSet<String>,
+) -> Element {
+    let title = catalogue.title(&id).to_owned();
+    let kind = catalogue.kind_label(&id);
+    let cover = stored.contains(&id).then(|| cover_src(&id));
     let key = id.clone();
     rsx! {
         button {
@@ -149,17 +190,17 @@ fn book_card(model: ModelSignal, items: &[CatalogItem], id: String) -> Element {
 
 fn continue_card(
     model: ModelSignal,
-    items: &[CatalogItem],
-    progress: &[ShelfProgress],
-    id: String,
+    catalogue: &Catalogue,
+    row: ShelfProgress,
+    stored: &BTreeSet<String>,
 ) -> Element {
-    let title = title_of(items, &id);
-    let kind = kind_label(items, &id);
-    let line = items.iter().find(|item| item.id == id).and_then(|item| {
-        let row = progress.iter().find(|row| row.book_id == item.id)?;
-        progress_line(&item.file_type, row.page, item.page_count)
-    });
-    let cover = cover_url(model, &id);
+    let id = row.book_id;
+    let title = catalogue.title(&id).to_owned();
+    let kind = catalogue.kind_label(&id);
+    let line = catalogue
+        .get(&id)
+        .and_then(|item| progress_line(&item.file_type, row.page, item.page_count));
+    let cover = stored.contains(&id).then(|| cover_src(&id));
     let key = id.clone();
     rsx! {
         button {
@@ -194,49 +235,4 @@ fn cover_box(cover: Option<String>, title: &str) -> Element {
             }
         }
     }
-}
-
-fn cover_url(model: ModelSignal, id: &str) -> Option<String> {
-    let url = model.read().covers.get(id).cloned().unwrap_or_default();
-    (!url.is_empty()).then_some(url)
-}
-
-fn by_title(items: &[CatalogItem], ids: Vec<String>) -> Vec<String> {
-    let mut ids = ids;
-    ids.sort_by(|left, right| {
-        title_of(items, left)
-            .to_ascii_lowercase()
-            .cmp(&title_of(items, right).to_ascii_lowercase())
-    });
-    ids
-}
-
-fn kind_label(items: &[CatalogItem], id: &str) -> &'static str {
-    let kind = items
-        .iter()
-        .find(|item| item.id == id)
-        .map(|item| item.file_type.as_str());
-    match kind {
-        Some("epub") => "EPUB",
-        Some("pdf") => "PDF",
-        Some("mobi") => "MOBI",
-        Some("cbr") => "CBR",
-        Some("cbz") => "CBZ",
-        Some("cb7") => "CB7",
-        Some("cbt") => "CBT",
-        Some("image-folder") => "FOLDER",
-        _ => "BOOK",
-    }
-}
-
-fn search_rows(items: &[CatalogItem]) -> Vec<SearchRow> {
-    items
-        .iter()
-        .map(|item| SearchRow {
-            id: item.id.clone(),
-            label: item.label.clone(),
-            title: item.title.clone(),
-            enriched: item.enriched_fingerprint.is_some(),
-        })
-        .collect()
 }

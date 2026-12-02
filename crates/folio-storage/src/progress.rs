@@ -200,6 +200,28 @@ pub(crate) fn reading(
     }
 }
 
+/// Every progress row with its book id, in book id order.
+pub(crate) fn readings(conn: &Connection) -> Result<Vec<(String, ReadingProgress)>, StorageError> {
+    let mut statement = conn.prepare(
+        "SELECT book_id, locator, page, chapter, COALESCE(complete, 0), updated_at
+         FROM progress ORDER BY book_id",
+    )?;
+    let rows = statement.query_map([], |row| {
+        let complete: i64 = row.get(4)?;
+        Ok((
+            row.get(0)?,
+            ReadingProgress {
+                locator: row.get(1)?,
+                page: row.get(2)?,
+                chapter: row.get(3)?,
+                complete: complete != 0,
+                updated_at: row.get(5)?,
+            },
+        ))
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
 fn now_millis() -> Result<i64, StorageError> {
     let elapsed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -222,5 +244,24 @@ mod tests {
             db.progress("book-1").unwrap().as_deref(),
             Some("epubcfi(/6/2)")
         );
+    }
+
+    #[test]
+    fn readings_returns_every_row_in_one_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::Database::open(&dir.path().join("folio.sqlite")).unwrap();
+        db.set_reading("b", "page:3", 3, "page:3", false, 20)
+            .unwrap();
+        db.set_reading("a", "chapter:1", 1, "chapter:1", true, 10)
+            .unwrap();
+
+        let rows = db.readings().unwrap();
+
+        let ids = rows.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>();
+        assert_eq!(ids, ["a", "b"]);
+        assert_eq!(rows[0].1.page, Some(1));
+        assert!(rows[0].1.complete);
+        assert_eq!(rows[1].1.locator, "page:3");
+        assert_eq!(rows[1].1.updated_at, 20);
     }
 }

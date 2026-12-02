@@ -196,13 +196,7 @@ fn read_book(pdfium: &Pdfium, bytes: &[u8]) -> Result<PdfBook, FormatError> {
 }
 
 fn read_all(source: &mut dyn SeekableSource) -> Result<Vec<u8>, FormatError> {
-    let len = usize::try_from(source.len()?).map_err(|_| FormatError::Invalid { kind: "pdf" })?;
-    let mut bytes = vec![0u8; len];
-    let read = source.read_at(0, &mut bytes)?;
-    if read != bytes.len() {
-        return Err(FormatError::Invalid { kind: "pdf" });
-    }
-    Ok(bytes)
+    crate::archive::read_source(source, "pdf")
 }
 
 fn target_pixels(points: f32, dpi: u16) -> Result<i32, FormatError> {

@@ -1,33 +1,49 @@
 //! Reader shell. Compiled only for desktop and mobile targets.
 
 use std::collections::BTreeMap;
-use std::sync::OnceLock;
-use std::time::Duration;
+use std::path::Path;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
+#[cfg(feature = "desktop")]
+use dioxus::desktop::{use_asset_handler, wry::http};
+#[cfg(all(feature = "mobile", not(feature = "desktop")))]
+use dioxus::mobile::{use_asset_handler, wry::http};
 use dioxus::prelude::*;
 use folio_platform::SecretStore;
 use folio_reader::{reading_action, ReadDirection, Side, TapZones, ZoneAction};
 
 use crate::paginate::{boox_window, paginate};
-use folio_storage::{CatalogItem, ReadingStats, StoredServer};
+use folio_storage::{ReadingStats, StoredServer, LIBRARY_PATHS_KEY};
 
+use crate::catalogue::Catalogue;
 use crate::chrome::{theme_attr, CHROME_CSS};
-use crate::kavita::{add_kavita, forget_server, update_kavita};
-use crate::session::{
-    add_server, app_files_dir, begin_session, browse_message, chapter_locator, cover_dir,
-    edit_server, end_session, library_parent, load_snapshot, open_at, open_database, page_data_url,
-    page_locator, place_index, record_page_count, save_bookmark, save_place, save_setting,
-    scan_libraries, LibrarySnapshot, OpenedBook, SessionError,
+use crate::covers::{cached_cover, cover_file, materialise, Cover, CoverQueue, COVER_ROUTE};
+use crate::folder_tree::FolderTree;
+use crate::kavita::{add_kavita, forget_server, list_page, turn_page, update_kavita, ListPage};
+use crate::library_paths::{
+    ensure_library_paths, library_folders, parse_folders, FolderBrowser, FolderList, LibraryFolder,
+    DEFAULT_PARENT,
 };
-use crate::shell::{self, Route};
+use crate::session::{
+    add_server, app_files_dir, begin_session, browse_message, chapter_locator, counted, cover_dir,
+    edit_server, end_session, grouped, load_snapshot, open_at, open_database, page_data_url,
+    page_locator, place_index, record_page_count, save_bookmark, save_place, save_setting,
+    scan_libraries, LibrarySnapshot, OpenedBook, ScanProgress, SessionError,
+};
+use crate::shell::{self, continue_reading, Route};
 
+mod folder_view;
+mod folders;
 mod icons;
 mod kavita;
 mod library;
+mod page_drawer;
 mod places;
 mod reading;
 
 use library::library_screen;
+use page_drawer::{Drawn, PageDrawer};
 use places::{history_screen, servers_screen, settings_screen, statistics_screen};
 use reading::reading_screen;
 
@@ -37,13 +53,63 @@ static DATABASE: OnceLock<folio_storage::Database> = OnceLock::new();
 
 type ModelSignal = Signal<AppModel, SyncStorage>;
 
+/// Status and shelf message when no library folder is configured.
+const NO_FOLDERS: &str = "No library folders. Add one in Settings → Library.";
+
+/// Shortest gap between two scan progress updates, so an e-ink screen is not redrawn for
+/// every file.
+const PROGRESS_EVERY: Duration = Duration::from_secs(1);
+
+/// Cards on one page of the Library grid and of search results, as on the Kavita Series panel.
+const SHELF_PAGE: usize = 40;
+
+/// Most covers the worker extracts from books in one batch.
+const COVER_EXTRACTIONS: usize = 8;
+
+/// Most books the worker checks in one batch, counting those whose cover is already stored.
+const COVER_PROBES: usize = 256;
+
+/// What a scan runs besides the local identity scan.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScanScope {
+    /// Launch and Rescan: Kavita download recovery and the saved-server rehome come first.
+    Full,
+    /// A library folder change: the local scan alone, so running downloads are untouched.
+    Local,
+}
+
+/// Which local view the Library screen shows while Kavita is off.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LocalView {
+    /// The title-ordered grid of the whole library.
+    Shelf,
+    /// The folder browser.
+    Folders,
+}
+
 struct AppModel {
     route: Route,
     status: String,
     scanning: bool,
     opening: bool,
     query: String,
-    items: Vec<CatalogItem>,
+    /// The catalogue, shared with renders and the cover worker.
+    catalogue: Arc<Catalogue>,
+    /// Row positions in `catalogue` that the shelf shows for `query`, in shelf order.
+    listing: Arc<Vec<usize>>,
+    /// Shelf page, counted from zero; `list_page` clamps it to the listing when drawn.
+    shelf_page: usize,
+    /// The local view the Library screen shows while Kavita is off.
+    local_view: LocalView,
+    /// The library folders as a tree, always built for `catalogue` and published with it.
+    folder_tree: Arc<FolderTree>,
+    /// The folder Folders shows; empty for the top level that several library folders share.
+    folder: String,
+    /// Row positions in `catalogue` that Folders shows: the books in `folder`, or the search
+    /// results beneath it.
+    folder_listing: Arc<Vec<usize>>,
+    /// Folders page, counted from zero; `list_page` clamps it to the listing when drawn.
+    folder_page: usize,
     progress: Vec<crate::shell::ShelfProgress>,
     history: Vec<String>,
     servers: Vec<StoredServer>,
@@ -59,12 +125,17 @@ struct AppModel {
     /// Id of the saved server the Servers form is editing. Empty means the form adds one.
     server_editing: String,
     open: Option<OpenState>,
-    /// Book id to a JPEG data URL. An empty string means the book has no cover.
-    covers: BTreeMap<String, String>,
+    /// What the cover directory holds for each book the cover worker has checked.
+    covers: BTreeMap<String, Cover>,
     covering: bool,
+    /// Incremented by every completed scan, so that the cover worker checks every book again.
+    cover_revision: u64,
     kavita: kavita::KavitaView,
     remote: Option<kavita::RemoteRead>,
     remote_epoch: u64,
+    /// Incremented at each book opening; a PDF's drawer delivers pages only while the open
+    /// book carries the value it was started with.
+    pdf_epoch: u64,
     align: String,
     indent: bool,
     hide_progress: bool,
@@ -72,6 +143,18 @@ struct AppModel {
     fit: String,
     reading_mode: String,
     zoom: u8,
+    /// Committed library folders, as Settings → Library lists them.
+    library_paths: Vec<LibraryFolder>,
+    /// Text in the library folder field.
+    path_input: String,
+    /// The folder the field is editing. `None` means the field adds one.
+    path_editing: Option<LibraryFolder>,
+    /// Sentence shown under the library folder field.
+    path_error: String,
+    /// The folder browser, while it is open.
+    browse: Option<FolderBrowser>,
+    /// What the current or last scan reported, shown under Rescan.
+    scan_status: String,
 }
 
 struct OpenState {
@@ -82,7 +165,12 @@ struct OpenState {
     screen: usize,
     pages_turned: i64,
     book: OpenedBook,
-    picture: Option<String>,
+    /// The page on screen, as a data URL. Only a PDF has one.
+    picture: Option<Arc<str>>,
+    /// Draws the pages beside the one on screen. Only a PDF has one.
+    drawer: Option<PageDrawer>,
+    /// `AppModel::pdf_epoch` at the opening that made this book open.
+    epoch: u64,
 }
 
 struct Place {
@@ -106,7 +194,14 @@ impl AppModel {
             scanning: false,
             opening: false,
             query: String::new(),
-            items: Vec::new(),
+            catalogue: Arc::default(),
+            listing: Arc::default(),
+            shelf_page: 0,
+            local_view: LocalView::Shelf,
+            folder_tree: Arc::default(),
+            folder: String::new(),
+            folder_listing: Arc::default(),
+            folder_page: 0,
             progress: Vec::new(),
             history: Vec::new(),
             servers: Vec::new(),
@@ -127,9 +222,11 @@ impl AppModel {
             open: None,
             covers: BTreeMap::new(),
             covering: false,
+            cover_revision: 0,
             kavita: kavita::KavitaView::new(),
             remote: None,
             remote_epoch: 0,
+            pdf_epoch: 0,
             align: "start".to_owned(),
             indent: false,
             hide_progress: false,
@@ -137,6 +234,12 @@ impl AppModel {
             fit: "screen".to_owned(),
             reading_mode: "paginated".to_owned(),
             zoom: 1,
+            library_paths: Vec::new(),
+            path_input: String::new(),
+            path_editing: None,
+            path_error: String::new(),
+            browse: None,
+            scan_status: String::new(),
         }
     }
 }
@@ -148,7 +251,11 @@ pub fn launch() {
 
 fn app() -> Element {
     let model = use_signal_sync(AppModel::new);
-    use_hook(|| start_scan(model));
+    use_hook(|| start_scan(model, ScanScope::Full));
+    let covers = use_hook(|| cover_dir(&app_files_dir()));
+    use_asset_handler(COVER_ROUTE, move |request, responder| {
+        responder.respond(cover_response(&covers, request.uri().path()));
+    });
     let remote = model.read().remote.is_some();
     let open = remote || model.read().open.is_some();
     let route = model.read().route;
@@ -175,6 +282,25 @@ fn app() -> Element {
             if !open {
                 {tab_bar(model)}
             }
+        }
+    }
+}
+
+/// The `covers` asset handler's answer: the stored image with its media type, or 404.
+fn cover_response(dir: &Path, request_path: &str) -> http::Response<Vec<u8>> {
+    match cover_file(dir, request_path) {
+        Some((bytes, media)) => {
+            let mut response = http::Response::new(bytes);
+            response.headers_mut().insert(
+                http::header::CONTENT_TYPE,
+                http::HeaderValue::from_static(media),
+            );
+            response
+        }
+        None => {
+            let mut response = http::Response::new(Vec::new());
+            *response.status_mut() = http::StatusCode::NOT_FOUND;
+            response
         }
     }
 }
@@ -215,48 +341,198 @@ fn current(active: bool) -> &'static str {
     }
 }
 
-fn start_scan(mut model: ModelSignal) {
+/// Previous and Next around a range label, for a grid shown a page at a time. Nothing for a
+/// list that fits on one page.
+fn pager(model: ModelSignal, page: ListPage, turn: fn(ModelSignal, i64)) -> Element {
+    if page.pages < 2 {
+        return rsx! {};
+    }
+    let label = format!(
+        "{}–{} of {}",
+        grouped(page.start.saturating_add(1)),
+        grouped(page.end),
+        grouped(page.total)
+    );
+    let last = page.index.saturating_add(1) >= page.pages;
+    rsx! {
+        div {
+            class: "f-chips",
+            button {
+                class: "f-chip",
+                disabled: page.index == 0,
+                onclick: move |_| turn(model, -1),
+                "Previous"
+            }
+            p { class: "f-meta", "{label}" }
+            button {
+                class: "f-chip",
+                disabled: last,
+                onclick: move |_| turn(model, 1),
+                "Next"
+            }
+        }
+    }
+}
+
+/// Store the search text with the listings it shows, Shelf and Folders, and return both to
+/// their first page.
+fn set_query(mut model: ModelSignal, query: String) {
+    // clone: an Arc, so the search runs without holding the model
+    let catalogue = model.read().catalogue.clone();
+    let listing = Arc::new(catalogue.listing(&query));
+    let mut guard = model.write();
+    guard.listing = if Arc::ptr_eq(&guard.catalogue, &catalogue) {
+        listing
+    } else {
+        // A snapshot replaced the catalogue during the search.
+        Arc::new(guard.catalogue.listing(&query))
+    };
+    guard.query = query;
+    guard.shelf_page = 0;
+    guard.folder_page = 0;
+    refresh_folder_listing(&mut guard);
+}
+
+/// Recompute the Folders listing from the model's tree, catalogue, Shelf listing, search text
+/// and folder. Every change to one of them calls this under the same write guard, so a
+/// listing is never published for a catalogue, folder or search that is no longer current.
+fn refresh_folder_listing(guard: &mut AppModel) {
+    let search = (!guard.query.is_empty()).then_some(guard.listing.as_slice());
+    let listing = guard
+        .folder_tree
+        .listing(&guard.catalogue, &guard.folder, search);
+    guard.folder_listing = Arc::new(listing);
+}
+
+/// Show `path` in Folders, or its nearest folder that still holds books, from its first page.
+fn open_folder(mut model: ModelSignal, path: String) {
+    {
+        let mut guard = model.write();
+        guard.folder = guard.folder_tree.nearest(&path);
+        guard.folder_page = 0;
+        refresh_folder_listing(&mut guard);
+    }
+    dioxus::document::eval("window.scrollTo(0, 0);");
+}
+
+/// Show the Shelf or Folders, leaving Kavita if it is showing. Kavita sets only `kavita.on`,
+/// so the local view, folder and search are as they were when the user returns.
+fn show_local(mut model: ModelSignal, view: LocalView) {
+    let mut guard = model.write();
+    guard.kavita.on = false;
+    guard.local_view = view;
+}
+
+/// Turn the shelf `delta` pages from the page on screen, and start the new page at its top.
+fn turn_shelf_page(mut model: ModelSignal, delta: i64) {
+    {
+        let mut guard = model.write();
+        guard.shelf_page = turn_page(guard.listing.len(), guard.shelf_page, SHELF_PAGE, delta);
+    }
+    // Next may sit under the grid; the new page should start at its first card.
+    dioxus::document::eval("window.scrollTo(0, 0);");
+}
+
+/// Turn Folders `delta` pages from the page on screen, and start the new page at its top.
+fn turn_folder_page(mut model: ModelSignal, delta: i64) {
+    {
+        let mut guard = model.write();
+        guard.folder_page = turn_page(
+            guard.folder_listing.len(),
+            guard.folder_page,
+            SHELF_PAGE,
+            delta,
+        );
+    }
+    dioxus::document::eval("window.scrollTo(0, 0);");
+}
+
+/// The local listing's page on screen and the ids of its books: the Folders listing while
+/// Folders is chosen, otherwise the Shelf listing. The render and the cover worker both take
+/// the page from here.
+fn shown_page(guard: &AppModel) -> (ListPage, Vec<String>) {
+    let (listing, index) = match guard.local_view {
+        LocalView::Shelf => (&guard.listing, guard.shelf_page),
+        LocalView::Folders => (&guard.folder_listing, guard.folder_page),
+    };
+    let page = list_page(listing.len(), index, SHELF_PAGE);
+    (page, guard.catalogue.page_ids(listing, page))
+}
+
+fn start_scan(mut model: ModelSignal, scope: ScanScope) {
     {
         let mut guard = model.write();
         if guard.scanning {
             return;
         }
         guard.scanning = true;
-        guard.status = "Scanning".to_owned();
+        guard.status = "Scanning…".to_owned();
+        guard.scan_status = "Scanning…".to_owned();
     }
     std::thread::spawn(move || {
-        if let Err(error) = scan_worker(model) {
+        if let Err(error) = scan_worker(model, scope) {
             let mut guard = model.write();
             guard.scanning = false;
             guard.status = error.to_string();
+            guard.scan_status = error.to_string();
         }
         fill_covers(model);
     });
 }
 
-fn scan_worker(model: ModelSignal) -> Result<(), SessionError> {
+fn scan_worker(model: ModelSignal, scope: ScanScope) -> Result<(), SessionError> {
     ensure_database()?;
-    let recover_note = match kavita::recover_kavita_downloads() {
-        Ok(()) => None,
-        Err(error) => Some(error.to_string()),
+    let (recover_note, moved, rehome_note) = match scope {
+        ScanScope::Full => {
+            let recover_note = match kavita::recover_kavita_downloads() {
+                Ok(()) => None,
+                Err(error) => Some(error.to_string()),
+            };
+            let (moved, rehome_note) = rehome_saved_server();
+            (recover_note, moved, rehome_note)
+        }
+        ScanScope::Local => (None, None, None),
     };
-    let (moved, rehome_note) = rehome_saved_server();
-    let parent = library_parent();
-    if !parent.is_dir() {
+    let covers = cover_dir(&app_files_dir());
+    let listed = {
+        let db = database()?;
+        ensure_library_paths(db, Path::new(DEFAULT_PARENT), &covers)?
+    };
+    let folders = match listed {
+        FolderList::Ready(folders) => folders,
+        FolderList::Pending => {
+            reload_quiet(model);
+            finish_scan(
+                model,
+                moved,
+                format!("Library folder is not available: {DEFAULT_PARENT}."),
+                recover_note,
+                rehome_note,
+            );
+            return Ok(());
+        }
+    };
+    if scope == ScanScope::Full {
+        // The saved shelf, with its covers, is usable while the folders are walked.
         reload_quiet(model);
-        finish_scan(
-            model,
-            moved,
-            format!("Library folder is not available: {}.", parent.display()),
-            recover_note,
-            rehome_note,
-        );
-        return Ok(());
+        std::thread::spawn(move || fill_covers(model));
     }
-    let files = app_files_dir();
+    let mut shown = model;
+    let mut last: Option<Instant> = None;
+    let mut report = |step: ScanProgress<'_>| {
+        if last.is_some_and(|at| at.elapsed() < PROGRESS_EVERY) {
+            return;
+        }
+        last = Some(Instant::now());
+        let line = step.status();
+        let mut guard = shown.write();
+        // clone: the shelf header and the Library section each show the line
+        guard.status = line.clone();
+        guard.scan_status = line;
+    };
     let scan = {
         let db = database()?;
-        scan_libraries(&parent, db, &cover_dir(&files))?
+        scan_libraries(&folders, db, &covers, &mut report)?
     };
     let count = scan.outcome.rows.len();
     let unreadable = scan.unreadable;
@@ -265,14 +541,23 @@ fn scan_worker(model: ModelSignal) -> Result<(), SessionError> {
         load_snapshot(db)?
     };
     apply_snapshot(model, snapshot);
-    finish_scan(
-        model,
-        moved,
-        ready_status(count, &unreadable),
-        recover_note,
-        rehome_note,
-    );
+    next_cover_revision(model);
+    let status = if folders.is_empty() {
+        NO_FOLDERS.to_owned()
+    } else {
+        ready_status(count, &unreadable)
+    };
+    finish_scan(model, moved, status, recover_note, rehome_note);
     Ok(())
+}
+
+/// Start a new cover revision after a scan: folder edits rename cover files and retired books
+/// may return, so the worker checks every book again, visible ones first, and its states
+/// replace the old ones. The states are not cleared, which would flash every visible cover to
+/// its placeholder on an e-ink screen.
+fn next_cover_revision(mut model: ModelSignal) {
+    let mut guard = model.write();
+    guard.cover_revision = guard.cover_revision.wrapping_add(1);
 }
 
 fn rehome_saved_server() -> (Option<String>, Option<String>) {
@@ -309,6 +594,8 @@ fn finish_scan(
             guard.kavita.server_id = id;
         }
         guard.scanning = false;
+        // clone: the shelf header and the Library section each show the result
+        guard.scan_status = status.clone();
         guard.status = status;
     }
     if start_sync {
@@ -333,43 +620,10 @@ fn with_note(status: String, note: Option<&str>) -> String {
     }
 }
 
-fn cover_queue(model: &ModelSignal) -> Vec<(String, String)> {
-    let guard = model.read();
-    let ids = guard
-        .items
-        .iter()
-        .map(|item| item.id.clone())
-        .collect::<Vec<_>>();
-    let mut seen = std::collections::BTreeSet::new();
-    let mut queue = Vec::new();
-    for shelf in shell::home_shelves(&guard.progress, &ids) {
-        if shelf.name == "recently-read" {
-            continue;
-        }
-        let mut book_ids = shelf.book_ids;
-        if shelf.name == "catalog" {
-            book_ids.sort_by(|left, right| {
-                title_of(&guard.items, left)
-                    .to_ascii_lowercase()
-                    .cmp(&title_of(&guard.items, right).to_ascii_lowercase())
-            });
-        }
-        for id in book_ids {
-            if !seen.insert(id.clone()) {
-                continue;
-            }
-            let kind = guard
-                .items
-                .iter()
-                .find(|item| item.id == id)
-                .map(|item| item.file_type.clone())
-                .unwrap_or_default();
-            queue.push((id, kind));
-        }
-    }
-    queue
-}
-
+/// Check and make covers in the background: the visible books first, then the whole library
+/// in title order, a batch at a time. One worker runs at once. It follows the cover revision,
+/// and it gives up ownership under the same guard that found nothing left, so a scan that
+/// finishes meanwhile either sees it running or starts a new one.
 fn fill_covers(mut model: ModelSignal) {
     {
         let mut guard = model.write();
@@ -379,49 +633,109 @@ fn fill_covers(mut model: ModelSignal) {
         guard.covering = true;
     }
     let dir = cover_dir(&app_files_dir());
-    let library = library_parent();
+    let mut queue = CoverQueue::new(model.read().cover_revision);
     loop {
-        let items = cover_queue(&model);
-        let mut made_progress = false;
-        for (id, kind) in items {
-            if model.read().covers.contains_key(&id) {
-                continue;
+        // Read the list each batch, so a folder change made meanwhile is honoured.
+        let folders = match database().and_then(library_folders) {
+            Ok(folders) => folders,
+            Err(error) => {
+                tracing::debug!(%error, "covers stopped: the folder list could not be read");
+                model.write().covering = false;
+                return;
             }
-            while {
-                let guard = model.read();
-                guard.opening || guard.open.is_some()
-            } {
-                std::thread::sleep(Duration::from_millis(200));
+        };
+        let (first, visible, catalogue) = {
+            let mut guard = model.write();
+            if queue.revision() != guard.cover_revision {
+                queue = CoverQueue::new(guard.cover_revision);
             }
-            if model.read().covers.contains_key(&id) {
-                continue;
-            }
-            let url = match crate::covers::materialise(&dir, &id, &library, &kind) {
-                Ok(url) => url.unwrap_or_default(),
+            let visible = visible_cover_ids(&guard);
+            // clone: an Arc, so the batch reads the catalogue without holding the guard
+            let catalogue = Arc::clone(&guard.catalogue);
+            let Some(first) = queue.next(&visible, &catalogue) else {
+                guard.covering = false;
+                return;
+            };
+            (first, visible, catalogue)
+        };
+        let revision = queue.revision();
+        let mut made = Vec::new();
+        let mut checked = 0usize;
+        let mut extracted = 0usize;
+        let mut next = Some(first);
+        while let Some(id) = next {
+            wait_for_reader(model);
+            checked = checked.saturating_add(1);
+            let outcome = match cached_cover(&dir, &id) {
+                Ok(Some(cover)) => Ok(cover),
+                Ok(None) => {
+                    extracted = extracted.saturating_add(1);
+                    let kind = catalogue
+                        .get(&id)
+                        .map(|item| item.file_type.as_str())
+                        .unwrap_or_default();
+                    materialise(&dir, &id, &folders, kind)
+                }
+                Err(error) => Err(error),
+            };
+            match outcome {
+                Ok(cover) => {
+                    // clone: the queue and the published batch each keep the id
+                    queue.settled(id.clone());
+                    made.push((id, cover));
+                }
                 Err(error) => {
                     tracing::debug!(%error, %id, "cover was not stored");
-                    String::new()
+                    queue.failed(id);
                 }
+            }
+            next = if extracted < COVER_EXTRACTIONS && checked < COVER_PROBES {
+                queue.next(&visible, &catalogue)
+            } else {
+                None
             };
-            model.write().covers.insert(id, url);
-            made_progress = true;
         }
-        if !made_progress {
-            break;
+        if !made.is_empty() {
+            let mut guard = model.write();
+            // A batch begun before a scan finished may describe files a folder edit has moved.
+            if guard.cover_revision == revision {
+                guard.covers.extend(made);
+            }
         }
     }
-    model.write().covering = false;
+}
+
+/// Hold the cover worker while a book is opening or open, locally or from Kavita, so that
+/// extraction does not compete with reading.
+fn wait_for_reader(model: ModelSignal) {
+    while {
+        let guard = model.read();
+        guard.opening || guard.open.is_some() || guard.remote.is_some()
+    } {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// Books whose covers the Library screen shows now: the page on screen, then the Continue
+/// reading row when the Shelf shows it (Shelf chosen and no search).
+fn visible_cover_ids(guard: &AppModel) -> Vec<String> {
+    let (_, mut ids) = shown_page(guard);
+    if guard.local_view == LocalView::Shelf && guard.query.is_empty() {
+        ids.extend(
+            continue_reading(&guard.progress)
+                .into_iter()
+                .map(|row| row.book_id),
+        );
+    }
+    ids
 }
 
 fn open_book(mut model: ModelSignal, book_id: String) {
-    let file_type = {
-        let guard = model.read();
-        guard
-            .items
-            .iter()
-            .find(|item| item.id == book_id)
-            .map(|item| item.file_type.clone())
-    };
+    let file_type = model
+        .read()
+        .catalogue
+        .get(&book_id)
+        .map(|item| item.file_type.clone());
     let Some(file_type) = file_type else {
         model.write().status = "That book is not in the library.".to_owned();
         return;
@@ -441,8 +755,9 @@ fn open_book(mut model: ModelSignal, book_id: String) {
             guard.status = error.to_string();
             return;
         }
-        let parent = library_parent();
-        let opened = open_at(&parent, &book_id, &file_type);
+        let opened = database()
+            .and_then(library_folders)
+            .and_then(|folders| open_at(&folders, &book_id, &file_type));
         apply_open(model, book_id, opened);
     });
 }
@@ -464,52 +779,73 @@ fn apply_open(mut model: ModelSignal, book_id: String, opened: Result<OpenedBook
     if prepared.is_ok() {
         store_page_count(model, &book_id, book.len());
     }
+    let index = prepared.as_ref().map_or(0, |(_, index)| *index);
+    // Drawn before the write lock is taken, so that the screen can still read the model.
+    let first = matches!(book, OpenedBook::Pdf { .. }).then(|| pdf_page(&book, index));
+    let (picture, draw_error) = match &first {
+        Some(Ok(url)) => (Some(Arc::clone(url)), None),
+        // clone: the drawer keeps the error for this page, and the status shows it
+        Some(Err(message)) => (None, Some(message.clone())),
+        None => (None, None),
+    };
+    // Copied before the write lock borrows `model`, so that the drawer can deliver pages.
+    let target = model;
     let mut guard = model.write();
     guard.opening = false;
-    match prepared {
-        Ok((session_id, index)) => {
-            let (picture, draw_error) = drawn_picture(&book, index);
-            match draw_error {
-                Some(message) => guard.status = message,
-                None => guard.status.clear(),
-            }
-            guard.menu = false;
-            guard.open = Some(OpenState {
-                book_id,
-                session_id,
-                index,
-                screen: 0,
-                pages_turned: 0,
-                book,
-                picture,
-            });
+    guard.pdf_epoch = guard.pdf_epoch.saturating_add(1);
+    let epoch = guard.pdf_epoch;
+    let drawer = first.and_then(|drawn| start_drawer(target, &book, index, epoch, drawn));
+    let session_id = match prepared {
+        Ok((session_id, _)) => {
+            guard.status = draw_error.unwrap_or_default();
+            session_id
         }
         Err(error) => {
-            let (picture, draw_error) = drawn_picture(&book, 0);
             guard.status = draw_error.unwrap_or_else(|| error.to_string());
-            guard.menu = false;
-            guard.open = Some(OpenState {
-                book_id,
-                session_id: String::new(),
-                index: 0,
-                screen: 0,
-                pages_turned: 0,
-                book,
-                picture,
-            });
+            String::new()
         }
+    };
+    guard.menu = false;
+    guard.open = Some(OpenState {
+        book_id,
+        session_id,
+        index,
+        screen: 0,
+        pages_turned: 0,
+        book,
+        picture,
+        drawer,
+        epoch,
+    });
+}
+
+/// Starts the page drawer for an opened PDF whose page `index` is drawn as `first`, or
+/// `None` for any other book. Pages it draws for the page on screen reach the model
+/// through `place_drawn`, for opening `epoch` only.
+fn start_drawer(
+    mut model: ModelSignal,
+    book: &OpenedBook,
+    index: usize,
+    epoch: u64,
+    first: Drawn,
+) -> Option<PageDrawer> {
+    if !matches!(book, OpenedBook::Pdf { .. }) {
+        return None;
     }
+    // clone: a PDF holds its file in an Arc, so the drawer shares the file with the book
+    let pdf = book.clone();
+    Some(PageDrawer::start(
+        book.len(),
+        index,
+        first,
+        move |page| pdf_page(&pdf, page),
+        move |page, drawn| place_drawn(&mut model.write(), epoch, page, drawn),
+    ))
 }
 
 /// The scan never opens books, so the count is learned here; `close_book` reloads it into the shelf.
 fn store_page_count(model: ModelSignal, book_id: &str, count: usize) {
-    let Some(item) = model
-        .read()
-        .items
-        .iter()
-        .find(|item| item.id == book_id)
-        .cloned()
-    else {
+    let Some(item) = model.read().catalogue.get(book_id).cloned() else {
         return;
     };
     if let Err(error) = database().and_then(|db| record_page_count(db, &item, count)) {
@@ -741,53 +1077,65 @@ fn apply_decision(mut model: ModelSignal, direction: Direction, decision: Decisi
                     return;
                 }
             }
-            let drawn = {
-                let guard = model.read();
-                guard
-                    .open
-                    .as_ref()
-                    .filter(|open| open.book_id == book_id)
-                    .map(|open| drawn_picture(&open.book, next))
-            };
-            let Some((picture, draw_error)) = drawn else {
-                return;
-            };
-            let drew_pdf = picture.is_some();
-            let mut guard = model.write();
-            if let Some(open) = guard.open.as_mut() {
-                if open.book_id == book_id {
-                    open.index = next;
-                    open.screen = screen;
-                    if matches!(open.book, OpenedBook::Pdf { .. }) {
-                        open.picture = picture;
-                    }
-                    if matches!(direction, Direction::Next) {
-                        open.pages_turned = open.pages_turned.saturating_add(1);
-                    }
-                }
-            }
-            if let Some(message) = draw_error {
-                guard.status = message;
-            } else if drew_pdf {
-                guard.status.clear();
-            }
+            land_on(&mut model.write(), &book_id, next, screen, direction);
         }
     }
 }
 
-fn drawn_picture(book: &OpenedBook, index: usize) -> (Option<String>, Option<String>) {
-    match pdf_picture(book, index) {
-        Ok(picture) => (picture, None),
-        Err(error) => (None, Some(error.to_string())),
+/// Moves the open book `book_id` to page `next` and screen `screen` after a turn in
+/// `direction`, and shows the page if its drawer has it drawn. A page still being drawn
+/// leaves the old picture up until the drawer delivers it. Nothing changes when another
+/// book is open.
+fn land_on(guard: &mut AppModel, book_id: &str, next: usize, screen: usize, direction: Direction) {
+    let Some(open) = guard.open.as_mut().filter(|open| open.book_id == book_id) else {
+        return;
+    };
+    open.index = next;
+    open.screen = screen;
+    if matches!(direction, Direction::Next) {
+        open.pages_turned = open.pages_turned.saturating_add(1);
+    }
+    let Some(drawer) = open.drawer.as_ref() else {
+        return;
+    };
+    match drawer.show(next, direction) {
+        Some(Ok(url)) => {
+            open.picture = Some(url);
+            guard.status.clear();
+        }
+        Some(Err(message)) => {
+            open.picture = None;
+            guard.status = message;
+        }
+        None => guard.status.clear(),
     }
 }
 
-fn pdf_picture(book: &OpenedBook, index: usize) -> Result<Option<String>, SessionError> {
-    if !matches!(book, OpenedBook::Pdf { .. }) {
-        return Ok(None);
+/// Shows page `index`, drawn by the drawer of opening `epoch`, if the open book is still
+/// that opening and still on that page. A drawn page leaves the status alone, since the
+/// turn has already cleared it; an error replaces it.
+fn place_drawn(guard: &mut AppModel, epoch: u64, index: usize, drawn: Drawn) {
+    let Some(open) = guard
+        .open
+        .as_mut()
+        .filter(|open| open.epoch == epoch && open.index == index)
+    else {
+        return;
+    };
+    match drawn {
+        Ok(url) => open.picture = Some(url),
+        Err(message) => {
+            open.picture = None;
+            guard.status = message;
+        }
     }
-    let bytes = book.pdf_png(index)?;
-    Ok(Some(page_data_url("page.png", &bytes)))
+}
+
+/// Page `index` of a PDF as a data URL, or the message for a page that cannot be drawn.
+fn pdf_page(book: &OpenedBook, index: usize) -> Drawn {
+    book.pdf_png(index)
+        .map(|png| Arc::from(page_data_url("page.png", &png)))
+        .map_err(|error| error.to_string())
 }
 
 fn change_font(model: ModelSignal, larger: bool) {
@@ -1004,21 +1352,26 @@ fn save_edit_clicked(mut model: ModelSignal) {
     }
 }
 
-fn test_edit_clicked(model: ModelSignal) {
-    let (id, url, secret) = {
+fn test_edit_clicked(mut model: ModelSignal) {
+    let (id, url, secret, saved_url) = {
         let guard = model.read();
+        let id = guard.server_editing.clone();
+        let saved_url = guard
+            .servers
+            .iter()
+            .find(|server| server.id == id)
+            .map(|server| server.url.clone());
         (
-            guard.server_editing.clone(),
+            id,
             guard.server_url.clone(),
             guard.server_secret.clone(),
+            saved_url,
         )
     };
-    let key = if secret.is_empty() {
-        None
-    } else {
-        Some(secret)
-    };
-    test_address(model, url, key, id);
+    match crate::kavita::resolve_edit_probe(&url, &secret, &id, saved_url.as_deref()) {
+        Ok((target, key)) => test_probe(model, target, key),
+        Err(message) => model.write().status = message.to_owned(),
+    }
 }
 
 fn test_connection_clicked(mut model: ModelSignal) {
@@ -1036,43 +1389,24 @@ fn test_connection_clicked(mut model: ModelSignal) {
             saved,
         )
     };
-    if !(url.is_empty() || url.starts_with("http://") || url.starts_with("https://")) {
-        model.write().status = "Type a URL that starts with http:// or https://.".to_owned();
-        return;
+    let saved_ref = saved
+        .as_ref()
+        .map(|(id, saved_url)| (id.as_str(), saved_url.as_str()));
+    match crate::kavita::resolve_add_probe(&kind, &url, &secret, saved_ref) {
+        Ok((target, key)) => test_probe(model, target, key),
+        Err(message) => model.write().status = message.to_owned(),
     }
-    if !secret.is_empty() && kind != "kavita" {
-        model.write().status = "Tap Kavita first.".to_owned();
-        return;
-    }
-    let stored = saved.filter(|_| secret.is_empty());
-    if secret.is_empty() && stored.is_none() && url.is_empty() {
-        model.write().status = "Type a URL that starts with http:// or https://.".to_owned();
-        return;
-    }
-    if secret.is_empty() && stored.is_none() {
-        model.write().status = "The Auth Key is missing.".to_owned();
-        return;
-    }
-    let target = if url.is_empty() {
-        stored
-            .as_ref()
-            .map(|(_, saved_url)| saved_url.clone())
-            .unwrap_or_default()
-    } else {
-        url
-    };
+}
+
+fn test_probe(mut model: ModelSignal, target: String, key: crate::kavita::ProbeKey) {
     model.write().status = "Contacting Kavita.".to_owned();
     std::thread::spawn(move || {
-        let key = if secret.is_empty() {
-            stored
-                .as_ref()
-                .map(|(id, _)| saved_key(id))
-                .unwrap_or(Err(SessionError::Server))
-        } else {
-            Ok(secret)
+        let resolved = match key {
+            crate::kavita::ProbeKey::Typed(secret) => Ok(secret),
+            crate::kavita::ProbeKey::Saved(server_id) => saved_key(&server_id),
         };
-        let message = match key {
-            Ok(key) => probe_message(&target, &key),
+        let message = match resolved {
+            Ok(secret) => probe_message(&target, &secret),
             Err(error) => crate::kavita::connection_failure(&error),
         };
         model.write().status = message;
@@ -1080,22 +1414,19 @@ fn test_connection_clicked(mut model: ModelSignal) {
 }
 
 fn test_address(mut model: ModelSignal, url: String, key: Option<String>, server_id: String) {
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
-        model.write().status = "Type a URL that starts with http:// or https://.".to_owned();
-        return;
+    let saved_url = {
+        let guard = model.read();
+        guard
+            .servers
+            .iter()
+            .find(|server| server.id == server_id)
+            .map(|server| server.url.clone())
+    };
+    let secret = key.unwrap_or_default();
+    match crate::kavita::resolve_edit_probe(&url, &secret, &server_id, saved_url.as_deref()) {
+        Ok((target, resolved)) => test_probe(model, target, resolved),
+        Err(message) => model.write().status = message.to_owned(),
     }
-    model.write().status = "Contacting Kavita.".to_owned();
-    std::thread::spawn(move || {
-        let key = match key {
-            Some(key) => Ok(key),
-            None => saved_key(&server_id),
-        };
-        let message = match key {
-            Ok(key) => probe_message(&url, &key),
-            Err(error) => crate::kavita::connection_failure(&error),
-        };
-        model.write().status = message;
-    });
 }
 
 fn test_saved_clicked(mut model: ModelSignal, id: String) {
@@ -1177,7 +1508,7 @@ fn use_as_kavita_clicked(mut model: ModelSignal, id: String) {
             {
                 let mut guard = model.write();
                 guard.kavita.on = true;
-                guard.kavita.server_id = new_id;
+                guard.kavita.switch_server(new_id);
                 guard.route = Route::Library;
                 guard.status = "The saved server is Kavita.".to_owned();
             }
@@ -1218,7 +1549,7 @@ fn browse_clicked(mut model: ModelSignal, id: String) {
     if kind == "kavita" {
         {
             let mut guard = model.write();
-            guard.kavita.server_id = id;
+            guard.kavita.switch_server(id);
             guard.route = Route::Library;
         }
         kavita::activate_kavita(model);
@@ -1253,7 +1584,12 @@ fn reload(mut model: ModelSignal) {
     apply_snapshot(model, snapshot);
 }
 
-fn apply_snapshot(mut model: ModelSignal, snapshot: LibrarySnapshot) {
+fn apply_snapshot(mut model: ModelSignal, mut snapshot: LibrarySnapshot) {
+    // Built before the write guard and before `setting_value` borrows the snapshot: indexing
+    // 24,000 rows must not hold up a render.
+    let catalogue = Arc::new(Catalogue::new(std::mem::take(&mut snapshot.items)));
+    let query = model.read().query.clone();
+    let listing = Arc::new(catalogue.listing(&query));
     let appearance = setting_value(&snapshot, "appearance").unwrap_or("system");
     let paper = setting_value(&snapshot, "reader.paper").unwrap_or("light");
     let font_px = setting_value(&snapshot, "reader.font_px")
@@ -1291,8 +1627,32 @@ fn apply_snapshot(mut model: ModelSignal, snapshot: LibrarySnapshot) {
     let hide_progress = setting_value(&snapshot, "reader.hide_progress") == Some("on");
     let follow_font = setting_value(&snapshot, "reader.follow_font") == Some("on");
     let wifi_only = setting_value(&snapshot, "kavita.wifi_only") != Some("off");
+    let library_paths = setting_value(&snapshot, LIBRARY_PATHS_KEY)
+        .map(parse_folders)
+        .unwrap_or_default();
+    // The model's tree was built for the model's catalogue, and both are replaced together
+    // below, so whichever snapshot lands first, the tree published here is built for
+    // `catalogue`. It is reused when nothing changed, as when a closed book reloads.
+    let (previous_catalogue, previous_tree) = {
+        let guard = model.read();
+        // clone: Arcs, so the tree is checked or built without holding the model
+        (guard.catalogue.clone(), guard.folder_tree.clone())
+    };
+    let folder_tree = FolderTree::rebuilt(
+        &previous_tree,
+        &previous_catalogue,
+        &catalogue,
+        &library_paths,
+    );
     let mut guard = model.write();
-    guard.items = snapshot.items;
+    guard.listing = if guard.query == query {
+        listing
+    } else {
+        // The search text changed while the catalogue was being indexed.
+        Arc::new(catalogue.listing(&guard.query))
+    };
+    guard.catalogue = catalogue;
+    guard.folder_tree = folder_tree;
     guard.progress = snapshot.progress;
     guard.history = snapshot.history;
     guard.servers = snapshot.servers;
@@ -1307,6 +1667,13 @@ fn apply_snapshot(mut model: ModelSignal, snapshot: LibrarySnapshot) {
     guard.fit = fit.to_owned();
     guard.reading_mode = reading_mode.to_owned();
     guard.kavita.wifi_only = wifi_only;
+    guard.library_paths = library_paths;
+    let folder = guard.folder_tree.nearest(&guard.folder);
+    if folder != guard.folder {
+        guard.folder = folder;
+        guard.folder_page = 0;
+    }
+    refresh_folder_listing(&mut guard);
 }
 
 fn setting_value<'a>(snapshot: &'a LibrarySnapshot, key: &str) -> Option<&'a str> {
@@ -1349,11 +1716,7 @@ fn place_at(book: &OpenedBook, index: usize) -> Result<Place, SessionError> {
 }
 
 fn ready_status(count: usize, unreadable: &[String]) -> String {
-    let books = if count == 1 {
-        "1 book".to_owned()
-    } else {
-        format!("{count} books")
-    };
+    let books = counted(count, "book", "books");
     if unreadable.is_empty() {
         books
     } else {
@@ -1383,10 +1746,225 @@ fn route_name_is(route: Route, name: &str) -> bool {
     shell::route_name(route) == name
 }
 
-fn title_of(items: &[CatalogItem], id: &str) -> String {
-    items
-        .iter()
-        .find(|item| item.id == id)
-        .map(|item| item.title.clone())
-        .unwrap_or_else(|| id.to_owned())
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+    use std::sync::Arc;
+
+    use folio_storage::CatalogItem;
+
+    use super::page_drawer::{Drawn, PageDrawer};
+    use super::{
+        land_on, place_drawn, refresh_folder_listing, shown_page, visible_cover_ids, AppModel,
+        Direction, LocalView, OpenState,
+    };
+    use crate::catalogue::Catalogue;
+    use crate::folder_tree::FolderTree;
+    use crate::library_paths::parse_folders;
+    use crate::session::OpenedBook;
+    use crate::shell::ShelfProgress;
+
+    const READING: &str = "/lib/Books/Small/reading.epub";
+
+    fn item(id: &str, title: &str) -> CatalogItem {
+        CatalogItem {
+            id: id.to_owned(),
+            source: id.to_owned(),
+            label: title.to_owned(),
+            file_type: "epub".to_owned(),
+            size: None,
+            modified_ms: None,
+            series_guess: String::new(),
+            series: None,
+            title: title.to_owned(),
+            page_count: None,
+            image_child_count: None,
+            fingerprint: String::new(),
+            enriched_fingerprint: None,
+        }
+    }
+
+    /// A model of 45 books in `/lib/Books/Big` and one unfinished book in `/lib/Books/Small`,
+    /// showing the Shelf with no search.
+    fn model() -> AppModel {
+        let mut items = (0..45)
+            .map(|n| {
+                item(
+                    &format!("/lib/Books/Big/{n:02}.epub"),
+                    &format!("Big {n:02}"),
+                )
+            })
+            .collect::<Vec<_>>();
+        items.push(item(READING, "Reading"));
+        let catalogue = Arc::new(Catalogue::new(items));
+        let folders = parse_folders("/lib/Books");
+        let mut model = AppModel::new();
+        model.folder_tree = Arc::new(FolderTree::new(&catalogue, &folders));
+        model.listing = Arc::new(catalogue.listing(""));
+        model.catalogue = catalogue;
+        model.library_paths = folders;
+        model.progress = vec![ShelfProgress {
+            book_id: READING.to_owned(),
+            updated_at: 1,
+            complete: false,
+            page: Some(2),
+        }];
+        model
+    }
+
+    #[test]
+    fn the_second_folders_page_is_the_page_the_cover_worker_sees() {
+        let mut model = model();
+        model.local_view = LocalView::Folders;
+        model.folder = "/lib/Books/Big".to_owned();
+        model.folder_page = 1;
+        refresh_folder_listing(&mut model);
+        let (page, ids) = shown_page(&model);
+        assert_eq!((page.start, page.end, page.total), (40, 45, 45));
+        assert_eq!(
+            ids,
+            (40..45)
+                .map(|n| format!("/lib/Books/Big/{n:02}.epub"))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(visible_cover_ids(&model), ids);
+    }
+
+    #[test]
+    fn the_shelf_adds_continue_reading_and_a_folder_search_stays_beneath_the_folder() {
+        let mut model = model();
+        let (_, shelf) = shown_page(&model);
+        assert_eq!(shelf.len(), 40);
+        let visible = visible_cover_ids(&model);
+        assert_eq!(visible.len(), 41);
+        assert_eq!(visible.last().map(String::as_str), Some(READING));
+
+        model.local_view = LocalView::Folders;
+        model.query = "big".to_owned();
+        model.listing = Arc::new(model.catalogue.listing("big"));
+        model.folder = "/lib/Books/Small".to_owned();
+        refresh_folder_listing(&mut model);
+        assert!(model.folder_listing.is_empty());
+        model.folder = "/lib/Books".to_owned();
+        refresh_folder_listing(&mut model);
+        assert_eq!(model.folder_listing.len(), 45);
+        model.query.clear();
+        refresh_folder_listing(&mut model);
+        assert!(model.folder_listing.is_empty());
+    }
+
+    const PDF: &str = "/lib/a.pdf";
+
+    /// A model with a five-page PDF open on page `index` from opening `epoch`, showing the
+    /// picture "old", with the status "Opening".
+    fn reading(epoch: u64, index: usize, drawer: Option<PageDrawer>) -> AppModel {
+        let mut model = AppModel::new();
+        model.status = "Opening".to_owned();
+        model.open = Some(OpenState {
+            book_id: PDF.to_owned(),
+            session_id: String::new(),
+            index,
+            screen: 0,
+            pages_turned: 0,
+            book: OpenedBook::Pdf {
+                title: "a".to_owned(),
+                bytes: Arc::new(Vec::new()),
+                page_count: 5,
+            },
+            picture: Some(Arc::from("old")),
+            drawer,
+            epoch,
+        });
+        model
+    }
+
+    /// A drawer over five pages holding page `index` as `drawn`, whose other draws wait
+    /// until the returned sender is dropped.
+    fn held_drawer(index: usize, drawn: Drawn) -> (PageDrawer, mpsc::Sender<()>) {
+        let (hold, wait) = mpsc::channel::<()>();
+        let drawer = PageDrawer::start(
+            5,
+            index,
+            drawn,
+            move |_| {
+                let _ = wait.recv();
+                Err("not drawn".to_owned())
+            },
+            |_, _| {},
+        );
+        (drawer, hold)
+    }
+
+    fn picture(model: &AppModel) -> Option<&str> {
+        model.open.as_ref().and_then(|open| open.picture.as_deref())
+    }
+
+    fn place(model: &AppModel) -> Option<(usize, i64)> {
+        model
+            .open
+            .as_ref()
+            .map(|open| (open.index, open.pages_turned))
+    }
+
+    fn url(text: &str) -> Drawn {
+        Ok(Arc::from(text))
+    }
+
+    #[test]
+    fn a_turn_to_a_drawn_page_shows_it_and_clears_the_status() {
+        let (drawer, _hold) = held_drawer(3, url("p3"));
+        let mut model = reading(1, 2, Some(drawer));
+        land_on(&mut model, PDF, 3, 0, Direction::Next);
+        assert_eq!(picture(&model), Some("p3"));
+        assert_eq!(model.status, "");
+        assert_eq!(place(&model), Some((3, 1)));
+    }
+
+    #[test]
+    fn a_turn_to_a_page_that_failed_shows_its_message() {
+        let (drawer, _hold) = held_drawer(3, Err("bad page".to_owned()));
+        let mut model = reading(1, 2, Some(drawer));
+        land_on(&mut model, PDF, 3, 0, Direction::Next);
+        assert_eq!(picture(&model), None);
+        assert_eq!(model.status, "bad page");
+    }
+
+    #[test]
+    fn a_turn_to_a_page_not_yet_drawn_keeps_the_old_picture() {
+        let (drawer, _hold) = held_drawer(2, url("p2"));
+        let mut model = reading(1, 2, Some(drawer));
+        land_on(&mut model, PDF, 1, 0, Direction::Previous);
+        assert_eq!(picture(&model), Some("old"));
+        assert_eq!(model.status, "");
+        assert_eq!(place(&model), Some((1, 0)));
+    }
+
+    #[test]
+    fn a_turn_for_another_book_changes_nothing() {
+        let mut model = reading(1, 2, None);
+        land_on(&mut model, "/lib/b.pdf", 3, 0, Direction::Next);
+        assert_eq!(place(&model), Some((2, 0)));
+        assert_eq!(model.status, "Opening");
+    }
+
+    #[test]
+    fn a_delivered_page_shows_only_on_its_own_opening_and_page() {
+        let mut model = reading(7, 2, None);
+        place_drawn(&mut model, 6, 2, url("stale"));
+        place_drawn(&mut model, 7, 3, url("left"));
+        assert_eq!(picture(&model), Some("old"));
+        place_drawn(&mut model, 7, 2, url("p2"));
+        assert_eq!(picture(&model), Some("p2"));
+    }
+
+    #[test]
+    fn a_delivered_page_keeps_a_newer_status_and_an_error_replaces_it() {
+        let mut model = reading(7, 2, None);
+        model.status = "Bookmark saved.".to_owned();
+        place_drawn(&mut model, 7, 2, url("p2"));
+        assert_eq!(model.status, "Bookmark saved.");
+        place_drawn(&mut model, 7, 2, Err("bad page".to_owned()));
+        assert_eq!(picture(&model), None);
+        assert_eq!(model.status, "bad page");
+    }
 }

@@ -3,10 +3,11 @@
 //! The Auth Key is sent as a header. It is not written to the error text.
 
 use std::io::Read;
-use std::sync::{Arc, OnceLock};
-use std::time::{Duration, SystemTime};
+use std::sync::OnceLock;
+use std::time::Duration;
 
-use ureq::{Agent, Response};
+use ureq::tls::TlsConfig;
+use ureq::{Agent, Body};
 
 use crate::kavita_api::KavitaRequest;
 use crate::ServerError;
@@ -17,8 +18,8 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_BODY: u64 = 256 * 1024 * 1024;
 
 /// Perform `request`. A 401 or 403 is [`ServerError::Refused`]. Any other non-success
-/// HTTP status is [`ServerError::Feed`]. A name that does not resolve is [`ServerError::Dns`].
-/// Any other socket failure is [`ServerError::Transport`].
+/// HTTP status (including 3xx redirects) is [`ServerError::Feed`]. A name that does not resolve
+/// is [`ServerError::Dns`]. Any other socket failure is [`ServerError::Transport`].
 ///
 /// `allow_invalid_certs` skips certificate checks. The default caller passes `false`.
 ///
@@ -26,7 +27,7 @@ const MAX_BODY: u64 = 256 * 1024 * 1024;
 ///
 /// Returns [`ServerError::Secret`] when the request has no Auth Key,
 /// [`ServerError::Refused`] when the status is 401 or 403,
-/// [`ServerError::Feed`] when another status is not success or the body is too large,
+/// [`ServerError::Feed`] when another status is not 2xx or the body is too large,
 /// [`ServerError::Dns`] when the name does not resolve,
 /// and [`ServerError::Transport`] when the host cannot be reached.
 pub fn execute(request: &KavitaRequest, allow_invalid_certs: bool) -> Result<Vec<u8>, ServerError> {
@@ -40,38 +41,33 @@ pub fn execute(request: &KavitaRequest, allow_invalid_certs: bool) -> Result<Vec
 
 fn send(agent: &Agent, request: &KavitaRequest) -> Result<Vec<u8>, ServerError> {
     let key = request.header("x-api-key").ok_or(ServerError::Secret)?;
-    let method = if request.body().is_some() {
-        "POST"
-    } else {
-        "GET"
-    };
-    let builder = agent
-        .request(method, request.url().as_str())
-        .set("x-api-key", key);
+    let url = request.url().as_str();
     let result = match request.body() {
-        Some(body) => builder
-            .set("Content-Type", "application/json")
-            .send_string(body),
-        None => builder.call(),
+        Some(body) => agent
+            .post(url)
+            .header("x-api-key", key)
+            .header("Content-Type", "application/json")
+            .send(body),
+        None => agent.get(url).header("x-api-key", key).call(),
     };
     match result {
-        Ok(response) => read_limited(response),
-        Err(ureq::Error::Status(code, _)) if code == 401 || code == 403 => {
-            Err(ServerError::Refused)
+        Ok(response) => {
+            if !response.status().is_success() {
+                return Err(ServerError::Feed);
+            }
+            read_limited(response.into_body())
         }
-        Err(ureq::Error::Status(_, _)) => Err(ServerError::Feed),
-        Err(ureq::Error::Transport(err)) if err.kind() == ureq::ErrorKind::Dns => {
-            Err(ServerError::Dns)
-        }
+        Err(ureq::Error::StatusCode(401 | 403)) => Err(ServerError::Refused),
+        Err(ureq::Error::StatusCode(_)) => Err(ServerError::Feed),
+        Err(ureq::Error::HostNotFound) => Err(ServerError::Dns),
         Err(_) => Err(ServerError::Transport),
     }
 }
 
-fn read_limited(response: Response) -> Result<Vec<u8>, ServerError> {
+fn read_limited(body: Body) -> Result<Vec<u8>, ServerError> {
     let limit = usize::try_from(MAX_BODY).unwrap_or(usize::MAX);
     let mut bytes = Vec::new();
-    response
-        .into_reader()
+    body.into_reader()
         .take(MAX_BODY.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|_| ServerError::Transport)?;
@@ -84,46 +80,29 @@ fn read_limited(response: Response) -> Result<Vec<u8>, ServerError> {
 fn strict_agent() -> &'static Agent {
     static AGENT: OnceLock<Agent> = OnceLock::new();
     AGENT.get_or_init(|| {
-        ureq::AgentBuilder::new()
-            .timeout_connect(TIMEOUT)
-            .timeout_read(TIMEOUT)
-            .timeout_write(TIMEOUT)
-            .redirects(0)
+        Agent::config_builder()
+            .timeout_connect(Some(TIMEOUT))
+            .timeout_per_read(Some(TIMEOUT))
+            .timeout_per_write(Some(TIMEOUT))
+            .max_redirects(0)
             .build()
+            .new_agent()
     })
 }
 
 fn insecure_agent() -> &'static Agent {
     static AGENT: OnceLock<Agent> = OnceLock::new();
     AGENT.get_or_init(|| {
-        let config = rustls::ClientConfig::builder()
-            .with_safe_defaults()
-            .with_custom_certificate_verifier(Arc::new(AcceptInvalidCerts))
-            .with_no_client_auth();
-        ureq::AgentBuilder::new()
-            .timeout_connect(TIMEOUT)
-            .timeout_read(TIMEOUT)
-            .timeout_write(TIMEOUT)
-            .redirects(0)
-            .tls_config(Arc::new(config))
+        let tls = TlsConfig::builder().disable_verification(true).build();
+        Agent::config_builder()
+            .timeout_connect(Some(TIMEOUT))
+            .timeout_per_read(Some(TIMEOUT))
+            .timeout_per_write(Some(TIMEOUT))
+            .max_redirects(0)
+            .tls_config(tls)
             .build()
+            .new_agent()
     })
-}
-
-struct AcceptInvalidCerts;
-
-impl rustls::client::ServerCertVerifier for AcceptInvalidCerts {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &rustls::Certificate,
-        _intermediates: &[rustls::Certificate],
-        _server_name: &rustls::ServerName,
-        _scts: &mut dyn Iterator<Item = &[u8]>,
-        _ocsp_response: &[u8],
-        _now: SystemTime,
-    ) -> Result<rustls::client::ServerCertVerified, rustls::Error> {
-        Ok(rustls::client::ServerCertVerified::assertion())
-    }
 }
 
 #[cfg(test)]
@@ -195,5 +174,36 @@ mod tests {
         assert!(matches!(error, ServerError::Refused));
         assert!(!error.to_string().contains("raw-api-key"));
         handle.join().expect("server");
+    }
+
+    #[test]
+    fn redirect_responses_are_rejected_as_feed_errors() {
+        for status_line in [
+            "301 Moved Permanently",
+            "302 Found",
+            "307 Temporary Redirect",
+            "308 Permanent Redirect",
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+            let port = listener.local_addr().expect("addr").port();
+            let reply = format!(
+                "HTTP/1.1 {status_line}\r\nLocation: https://other.example/\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK"
+            );
+            let handle = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut buffer = [0u8; 1024];
+                let _count = stream.read(&mut buffer);
+                stream.write_all(reply.as_bytes()).expect("write");
+            });
+            let mut base = url::Url::parse("http://127.0.0.1/").expect("url");
+            base.set_port(Some(port)).expect("port");
+            let request = libraries_request(base.as_str(), "raw-api-key").expect("request");
+            let error = execute(&request, false).expect_err("redirect");
+            assert!(
+                matches!(error, ServerError::Feed),
+                "{status_line}: {error:?}"
+            );
+            handle.join().expect("server");
+        }
     }
 }
