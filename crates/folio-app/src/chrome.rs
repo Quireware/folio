@@ -50,7 +50,7 @@ mod tests {
         &rest[..end]
     }
 
-    const UI_SOURCES: [(&str, &str); 9] = [
+    const UI_SOURCES: [(&str, &str); 10] = [
         ("ui/mod.rs", include_str!("ui/mod.rs")),
         ("ui/library.rs", include_str!("ui/library.rs")),
         ("ui/places.rs", include_str!("ui/places.rs")),
@@ -60,6 +60,7 @@ mod tests {
         ("ui/folders.rs", include_str!("ui/folders.rs")),
         ("ui/folder_view.rs", include_str!("ui/folder_view.rs")),
         ("ui/rsvp.rs", include_str!("ui/rsvp.rs")),
+        ("ui/collections.rs", include_str!("ui/collections.rs")),
     ];
 
     const COMPONENT_CLASSES: [&str; 72] = [
@@ -289,6 +290,12 @@ mod tests {
     }
 
     #[test]
+    fn segment_items_fit_four_labels_and_pressed_books_have_high_contrast_border() {
+        assert!(CHROME_CSS.contains(".f-seg__item{flex:1;min-width:0;min-height:var(--tap)"));
+        assert!(CHROME_CSS.contains(".f-book[aria-pressed=\"true\"] .f-cover{"));
+    }
+
+    #[test]
     fn every_class_used_in_ui_is_defined() {
         for (file, source) in UI_SOURCES {
             for name in used_classes(source) {
@@ -354,6 +361,27 @@ mod tests {
     #[test]
     fn rsvp_rs_has_no_colour_literals() {
         assert_no_colours("ui/rsvp.rs");
+    }
+
+    #[test]
+    fn collections_rs_has_no_colour_literals() {
+        assert_no_colours("ui/collections.rs");
+    }
+
+    #[test]
+    fn library_rs_wires_collections_segment_and_picking_aria_pressed() {
+        let source = include_str!("ui/library.rs");
+        assert!(source.contains("LocalView::Collections"));
+        assert!(source.contains("aria_pressed:"));
+    }
+
+    #[test]
+    fn kavita_rs_wires_revision_guarded_covers_and_collection_invalidation() {
+        let source = include_str!("ui/kavita.rs");
+        assert!(source.contains("cover_revision"));
+        assert!(source.contains("detail_epoch"));
+        assert!(source.contains("ReturnCollection"));
+        assert!(source.contains("reload_collections"));
     }
 
     #[test]

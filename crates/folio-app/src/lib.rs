@@ -2,6 +2,7 @@
 #![deny(missing_docs)]
 
 pub mod catalogue;
+pub mod collections;
 #[cfg(any(test, feature = "desktop", feature = "mobile"))]
 mod covers;
 pub mod folder_tree;

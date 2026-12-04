@@ -22,8 +22,12 @@ pub use bookmark::Bookmark;
 pub use catalog::CatalogItem;
 pub use collection::{
     add_collection_item, add_tag, clear_history, clear_history_one, collection_items,
-    create_collection, history, open_history, rating, remove_collection_item, set_rating,
-    set_smart_rule, smart_rule, tags,
+    create_collection, create_manual_collection, delete_manual_collection, history,
+    kavita_series_collection_ids, list_manual_collections, manual_collection_members, open_history,
+    prune_missing_local_collection_items, rating, remove_collection_item, rename_manual_collection,
+    set_collection_item, set_collection_kavita_series, set_rating, set_smart_rule, smart_rule,
+    tags, validate_collection_name, CollectionKavitaMember, ManualCollectionMembers,
+    ManualCollectionRow, MAX_COLLECTION_NAME_CHARS,
 };
 pub use kavita::{
     acknowledge_kavita_mark, acknowledge_kavita_progress, apply_kavita_pull, claim_kavita_download,
@@ -118,6 +122,9 @@ pub enum StorageError {
     /// A rating was outside one half-star to five stars.
     #[error("rating must be from one half-star to five stars")]
     Rating,
+    /// A collection name was blank, too long, or contained control characters.
+    #[error("collection name must be 1 to 120 characters on a single line")]
+    InvalidName,
 }
 
 enum Job {

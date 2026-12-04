@@ -37,6 +37,7 @@ use crate::session::{
 };
 use crate::shell::{self, continue_reading, Route};
 
+mod collections;
 mod folder_view;
 mod folders;
 mod icons;
@@ -90,6 +91,8 @@ enum LocalView {
     Shelf,
     /// The folder browser.
     Folders,
+    /// Device-local collections spanning Shelf and Kavita.
+    Collections,
 }
 
 struct AppModel {
@@ -167,6 +170,8 @@ struct AppModel {
     rsvp_epoch: u64,
     /// The speed-reading message the reader menu and the paused player show.
     rsvp_note: String,
+    /// Manual cross-source collections view and picking state.
+    collections: collections::CollectionsView,
 }
 
 struct OpenState {
@@ -257,6 +262,7 @@ impl AppModel {
             rsvp_wpm: folio_reader::DEFAULT_WPM,
             rsvp_epoch: 0,
             rsvp_note: String::new(),
+            collections: collections::CollectionsView::new(),
         }
     }
 }
@@ -425,7 +431,14 @@ fn set_query(mut model: ModelSignal, query: String) {
     guard.query = query;
     guard.shelf_page = 0;
     guard.folder_page = 0;
+    guard.collections.page = 0;
     refresh_folder_listing(&mut guard);
+    let fetch_remote_covers = guard.kavita.on
+        || (guard.local_view == LocalView::Collections && guard.collections.open_id.is_some());
+    drop(guard);
+    if fetch_remote_covers {
+        kavita::fetch_covers(model);
+    }
 }
 
 /// Recompute the Folders listing from the model's tree, catalogue, Shelf listing, search text
@@ -453,9 +466,15 @@ fn open_folder(mut model: ModelSignal, path: String) {
 /// Show the Shelf or Folders, leaving Kavita if it is showing. Kavita sets only `kavita.on`,
 /// so the local view, folder and search are as they were when the user returns.
 fn show_local(mut model: ModelSignal, view: LocalView) {
-    let mut guard = model.write();
-    guard.kavita.on = false;
-    guard.local_view = view;
+    {
+        let mut guard = model.write();
+        guard.kavita.on = false;
+        guard.local_view = view;
+        guard.kavita.bump_detail_epoch();
+    }
+    if view == LocalView::Collections {
+        collections::reload_collections(model);
+    }
 }
 
 /// Turn the shelf `delta` pages from the page on screen, and start the new page at its top.
@@ -489,6 +508,7 @@ fn shown_page(guard: &AppModel) -> (ListPage, Vec<String>) {
     let (listing, index) = match guard.local_view {
         LocalView::Shelf => (&guard.listing, guard.shelf_page),
         LocalView::Folders => (&guard.folder_listing, guard.folder_page),
+        LocalView::Collections => return (list_page(0, 0, SHELF_PAGE), Vec::new()),
     };
     let page = list_page(listing.len(), index, SHELF_PAGE);
     (page, guard.catalogue.page_ids(listing, page))
@@ -754,6 +774,9 @@ fn wait_for_reader(model: ModelSignal) {
 /// Books whose covers the Library screen shows now: the page on screen, then the Continue
 /// reading row when the Shelf shows it (Shelf chosen and no search).
 fn visible_cover_ids(guard: &AppModel) -> Vec<String> {
+    if guard.local_view == LocalView::Collections {
+        return guard.collections.visible_local_ids(&guard.query);
+    }
     let (_, mut ids) = shown_page(guard);
     if guard.local_view == LocalView::Shelf && guard.query.is_empty() {
         ids.extend(
@@ -1289,7 +1312,7 @@ fn add_server_clicked(mut model: ModelSignal) {
                 guard.server_secret.clear();
                 if let Some(id) = new_id {
                     guard.kavita.on = true;
-                    guard.kavita.server_id = id;
+                    guard.kavita.switch_server(id);
                     guard.route = Route::Library;
                 }
                 guard.status = "Server saved.".to_owned();
@@ -1374,11 +1397,18 @@ fn save_edit_clicked(mut model: ModelSignal) {
     match saved {
         Ok(()) => {
             cancel_edit_clicked(model);
-            model.write().status = "Server saved.".to_owned();
+            {
+                let mut guard = model.write();
+                guard.status = "Server saved.".to_owned();
+                if kavita && guard.kavita.server_id == id {
+                    guard.kavita.invalidate_covers();
+                }
+            }
             reload(model);
             if model.read().kavita.server_id == id {
                 kavita::refresh_kavita(model);
             }
+            collections::reload_collections(model);
         }
         Err(SessionError::NameTaken) => {
             model.write().status = "A server with that name is already saved.".to_owned();
@@ -1528,11 +1558,21 @@ fn delete_server_clicked(mut model: ModelSignal, id: String) {
             model.write().status = "Server removed.".to_owned();
             reload(model);
             if active {
-                let wifi_only = model.read().kavita.wifi_only;
+                let (wifi_only, cover_revision, detail_epoch) = {
+                    let guard = model.read();
+                    (
+                        guard.kavita.wifi_only,
+                        guard.kavita.cover_revision.wrapping_add(1),
+                        guard.kavita.detail_epoch.wrapping_add(1),
+                    )
+                };
                 let mut cleared = kavita::KavitaView::new();
                 cleared.wifi_only = wifi_only;
+                cleared.cover_revision = cover_revision;
+                cleared.detail_epoch = detail_epoch;
                 model.write().kavita = cleared;
             }
+            collections::reload_collections(model);
         }
         Err(error) => model.write().status = error.to_string(),
     }
@@ -1605,7 +1645,15 @@ fn set_route(mut model: ModelSignal, route: Route) {
     if !matches!(route, Route::Servers) && !model.read().server_editing.is_empty() {
         cancel_edit_clicked(model);
     }
-    model.write().route = route;
+    {
+        let mut guard = model.write();
+        if !matches!(route, Route::Library) {
+            guard.collections.picking = None;
+            guard.collections.picked_local.clear();
+            guard.collections.picked_kavita.clear();
+        }
+        guard.route = route;
+    }
 }
 
 fn reload(mut model: ModelSignal) {
@@ -1719,6 +1767,8 @@ fn apply_snapshot(mut model: ModelSignal, mut snapshot: LibrarySnapshot) {
         guard.folder_page = 0;
     }
     refresh_folder_listing(&mut guard);
+    drop(guard);
+    collections::reload_collections(model);
 }
 
 fn setting_value<'a>(snapshot: &'a LibrarySnapshot, key: &str) -> Option<&'a str> {

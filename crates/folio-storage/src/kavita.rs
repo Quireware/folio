@@ -605,7 +605,7 @@ fn prune_omitted_dependents(
             params![server_id, generation],
         )?;
     }
-    for table in ["kavita_outbox", "kavita_mark"] {
+    for table in ["kavita_outbox", "kavita_mark", "collection_kavita_series"] {
         conn.execute(
             &format!(
                 "DELETE FROM {table}
@@ -1003,6 +1003,10 @@ where
         )?;
         transaction.execute(
             "DELETE FROM kavita_mark WHERE server_id = ?1 AND series_id = ?2",
+            params![server_id, series_id],
+        )?;
+        transaction.execute(
+            "DELETE FROM collection_kavita_series WHERE server_id = ?1 AND series_id = ?2",
             params![server_id, series_id],
         )?;
         for chapter_id in chapter_ids {
@@ -1431,7 +1435,7 @@ const GENERATION_TABLES: [&str; 10] = [
     "kavita_shelf",
 ];
 
-const ALL_SERVER_TABLES: [&str; 15] = [
+const ALL_SERVER_TABLES: [&str; 16] = [
     "kavita_generation",
     "kavita_series",
     "kavita_library",
@@ -1447,6 +1451,7 @@ const ALL_SERVER_TABLES: [&str; 15] = [
     "kavita_outbox",
     "kavita_progress",
     "kavita_mark",
+    "collection_kavita_series",
 ];
 
 fn visible_named(
@@ -1470,7 +1475,10 @@ fn visible_named(
     })
 }
 
-fn published_generation(conn: &Connection, server_id: &str) -> Result<i64, StorageError> {
+pub(crate) fn published_generation(
+    conn: &Connection,
+    server_id: &str,
+) -> Result<i64, StorageError> {
     let mut statement =
         conn.prepare("SELECT published FROM kavita_generation WHERE server_id = ?1")?;
     let mut rows = statement.query([server_id])?;
@@ -1490,7 +1498,7 @@ fn mutated_at(conn: &Connection, server_id: &str) -> Result<i64, StorageError> {
     }
 }
 
-fn series_is_published(
+pub(crate) fn series_is_published(
     conn: &Connection,
     server_id: &str,
     series_id: i64,
@@ -2211,5 +2219,89 @@ mod tests {
                 .as_deref(),
             Some("queued")
         );
+    }
+
+    #[test]
+    fn collection_kavita_series_prunes_on_omission_drop_reset_and_forget() {
+        let db = test_db();
+        assert!(publish(
+            &db,
+            "server-1",
+            with_series(&[(1, "Keep"), (2, "Omit"), (3, "Drop")])
+        ));
+        assert!(publish(&db, "server-2", with_series(&[(1, "Other")])));
+        db.upsert_item(crate::CatalogItem {
+            id: "/local.epub".to_owned(),
+            source: "/local.epub".to_owned(),
+            label: "Local".to_owned(),
+            file_type: "epub".to_owned(),
+            size: Some(1),
+            modified_ms: Some(1),
+            series_guess: String::new(),
+            series: None,
+            title: "Local".to_owned(),
+            page_count: None,
+            image_child_count: None,
+            fingerprint: "fp".to_owned(),
+            enriched_fingerprint: None,
+        })
+        .expect("local");
+
+        let cid = crate::create_manual_collection(&db, "Reading").expect("collection");
+        crate::set_collection_item(&db, &cid, "/local.epub", true).expect("local member");
+        for sid in [1, 2, 3] {
+            crate::set_collection_kavita_series(&db, &cid, "server-1", sid, true).expect("s1");
+        }
+        crate::set_collection_kavita_series(&db, &cid, "server-2", 1, true).expect("s2");
+
+        assert!(publish(
+            &db,
+            "server-1",
+            with_series(&[(1, "Keep"), (3, "Drop")])
+        ));
+        assert!(
+            crate::kavita_series_collection_ids(&db, "server-1", 2)
+                .expect("rev after omit")
+                .is_empty(),
+            "omitted series row must be pruned from collection_kavita_series"
+        );
+        let ids_after_omit: Vec<(String, i64)> = crate::manual_collection_members(&db, &cid)
+            .expect("members")
+            .kavita_series
+            .into_iter()
+            .map(|m| (m.server_id, m.series_id))
+            .collect();
+        assert_eq!(
+            ids_after_omit,
+            vec![
+                ("server-1".to_owned(), 3),
+                ("server-1".to_owned(), 1),
+                ("server-2".to_owned(), 1),
+            ]
+        );
+
+        assert!(drop_kavita_series(&db, "server-1", 3, |_| true)
+            .expect("drop")
+            .is_some());
+        assert!(crate::kavita_series_collection_ids(&db, "server-1", 3)
+            .expect("rev after drop")
+            .is_empty());
+
+        reset_kavita_server(&db, stored("server-1", "http://kavita-new.test")).expect("reset");
+        assert!(crate::kavita_series_collection_ids(&db, "server-1", 1)
+            .expect("rev after reset")
+            .is_empty());
+        assert_eq!(
+            crate::kavita_series_collection_ids(&db, "server-2", 1).expect("s2 intact"),
+            vec![cid.clone()]
+        );
+
+        forget_kavita_server(&db, "server-2").expect("forget");
+        assert!(crate::kavita_series_collection_ids(&db, "server-2", 1)
+            .expect("rev after forget")
+            .is_empty());
+        let final_members = crate::manual_collection_members(&db, &cid).expect("final");
+        assert!(final_members.kavita_series.is_empty());
+        assert_eq!(final_members.local_item_ids, vec!["/local.epub".to_owned()]);
     }
 }

@@ -79,6 +79,14 @@ CREATE TABLE IF NOT EXISTS collection_items (
     item_id TEXT NOT NULL,
     PRIMARY KEY (collection_id, item_id)
 );
+CREATE TABLE IF NOT EXISTS collection_kavita_series (
+    collection_id TEXT NOT NULL,
+    server_id TEXT NOT NULL,
+    series_id INTEGER NOT NULL,
+    PRIMARY KEY (collection_id, server_id, series_id)
+);
+CREATE INDEX IF NOT EXISTS collection_kavita_series_server_series
+    ON collection_kavita_series (server_id, series_id);
 CREATE TABLE IF NOT EXISTS tags (
     book_id TEXT NOT NULL,
     tag TEXT NOT NULL,
@@ -254,6 +262,7 @@ pub(crate) fn migrate(conn: &Connection) -> Result<(), rusqlite::Error> {
         "series_id",
         "INTEGER NOT NULL DEFAULT 0",
     )?;
+    ensure_version(conn, 5)?;
     Ok(())
 }
 
@@ -294,4 +303,75 @@ fn ensure_column(
     }
     conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {name} {decl}"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::Connection;
+
+    use super::migrate;
+
+    #[test]
+    fn migrate_v5_creates_collection_kavita_series_and_index_on_fresh_and_v4_databases() {
+        let conn = Connection::open_in_memory().expect("open");
+        migrate(&conn).expect("fresh migrate");
+
+        let version: i64 = conn
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+                row.get(0)
+            })
+            .expect("version");
+        assert_eq!(version, 5);
+
+        let table_exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'collection_kavita_series'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("table");
+        assert_eq!(table_exists, 1);
+
+        let index_exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'collection_kavita_series_server_series'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("index");
+        assert_eq!(index_exists, 1);
+
+        conn.execute(
+            "INSERT INTO collections (id, name) VALUES ('c1', 'Saved')",
+            [],
+        )
+        .expect("collection");
+        conn.execute(
+            "INSERT INTO collection_items (collection_id, item_id) VALUES ('c1', '/books/a.epub')",
+            [],
+        )
+        .expect("item");
+        conn.execute("DROP TABLE collection_kavita_series", [])
+            .expect("drop table");
+        conn.execute("DELETE FROM schema_migrations WHERE version = 5", [])
+            .expect("drop v5");
+
+        migrate(&conn).expect("upgrade migrate");
+
+        let upgraded_version: i64 = conn
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+                row.get(0)
+            })
+            .expect("upgraded version");
+        assert_eq!(upgraded_version, 5);
+
+        let preserved: String = conn
+            .query_row(
+                "SELECT item_id FROM collection_items WHERE collection_id = 'c1'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("preserved item");
+        assert_eq!(preserved, "/books/a.epub");
+    }
 }

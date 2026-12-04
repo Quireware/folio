@@ -13,10 +13,10 @@ use folio_reader::{
 };
 use folio_server::ServerError;
 use folio_storage::{
-    kavita_downloads, servers, visible_kavita_chapters, visible_kavita_collections,
-    visible_kavita_filters, visible_kavita_mirror, visible_kavita_reading_lists,
-    visible_kavita_series, KavitaBookmarkRow, KavitaChapterRow, KavitaDownloadRow, KavitaHomeRow,
-    KavitaLibraryRow, KavitaNamedRow, KavitaSeriesRow,
+    kavita_downloads, kavita_mirror_mutated, servers, visible_kavita_chapters,
+    visible_kavita_collections, visible_kavita_filters, visible_kavita_mirror,
+    visible_kavita_reading_lists, visible_kavita_series, KavitaBookmarkRow, KavitaChapterRow,
+    KavitaDownloadRow, KavitaHomeRow, KavitaLibraryRow, KavitaNamedRow, KavitaSeriesRow,
 };
 
 use crate::kavita::{
@@ -29,6 +29,14 @@ use crate::session::{app_files_dir, page_data_url, save_setting, sync_now, Sessi
 
 use super::{bookmark, database, pressed, set_paper, AppModel, ModelSignal};
 use crate::chrome::theme_attr;
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct ReturnCollection {
+    pub(super) collection_id: String,
+    pub(super) server_id: String,
+    pub(super) series_id: i64,
+    pub(super) epoch: u64,
+}
 
 pub(super) struct KavitaView {
     pub(super) on: bool,
@@ -51,6 +59,9 @@ pub(super) struct KavitaView {
     pub(super) sort: String,
     pub(super) library_filter: i64,
     pub(super) covers: BTreeMap<i64, String>,
+    pub(super) cover_revision: u64,
+    pub(super) detail_epoch: u64,
+    pub(super) return_collection: Option<ReturnCollection>,
     pub(super) invalid_cert: bool,
     pub(super) wifi_only: bool,
     pub(super) busy: bool,
@@ -83,6 +94,9 @@ impl KavitaView {
             sort: "name".to_owned(),
             library_filter: 0,
             covers: BTreeMap::new(),
+            cover_revision: 0,
+            detail_epoch: 0,
+            return_collection: None,
             invalid_cert: false,
             wifi_only: true,
             busy: false,
@@ -111,12 +125,29 @@ pub(super) struct RemoteRead {
 }
 
 impl KavitaView {
+    pub(super) fn bump_detail_epoch(&mut self) -> u64 {
+        self.detail_epoch = self.detail_epoch.wrapping_add(1);
+        self.return_collection = None;
+        self.detail_epoch
+    }
+
+    pub(super) fn invalidate_covers(&mut self) {
+        self.covers.clear();
+        self.cover_revision = self.cover_revision.wrapping_add(1);
+    }
+
+    pub(super) fn evict_cover(&mut self, series_id: i64) {
+        self.covers.remove(&series_id);
+        self.cover_revision = self.cover_revision.wrapping_add(1);
+    }
+
     pub(super) fn switch_server(&mut self, server_id: String) {
         if self.server_id == server_id {
             return;
         }
         self.server_id = server_id;
-        self.covers.clear();
+        self.invalidate_covers();
+        self.bump_detail_epoch();
         self.library_filter = 0;
         self.format_filter.clear();
         self.page = 0;
@@ -134,29 +165,31 @@ impl KavitaView {
     }
 }
 
+pub(super) fn default_kavita_server(guard: &AppModel) -> String {
+    if !guard.kavita.server_id.is_empty()
+        && guard
+            .servers
+            .iter()
+            .any(|server| server.id == guard.kavita.server_id && server.kind == "kavita")
+    {
+        guard.kavita.server_id.clone()
+    } else {
+        guard
+            .servers
+            .iter()
+            .find(|server| server.kind == "kavita")
+            .map(|server| server.id.clone())
+            .unwrap_or_default()
+    }
+}
+
 pub(super) fn activate_kavita(mut model: ModelSignal) {
-    let id = {
-        let guard = model.read();
-        if !guard.kavita.server_id.is_empty()
-            && guard
-                .servers
-                .iter()
-                .any(|server| server.id == guard.kavita.server_id && server.kind == "kavita")
-        {
-            guard.kavita.server_id.clone()
-        } else {
-            guard
-                .servers
-                .iter()
-                .find(|server| server.kind == "kavita")
-                .map(|server| server.id.clone())
-                .unwrap_or_default()
-        }
-    };
+    let id = default_kavita_server(&model.read());
     {
         let mut guard = model.write();
         guard.kavita.on = true;
         guard.kavita.switch_server(id.clone());
+        guard.kavita.bump_detail_epoch();
         guard.kavita.panel = "home".to_owned();
     }
     if id.is_empty() {
@@ -234,6 +267,7 @@ pub(super) fn sync_accounts(mut model: ModelSignal) {
         if model.read().kavita.on {
             refresh_kavita(model);
         }
+        super::collections::reload_collections(model);
         if !again {
             return;
         }
@@ -666,22 +700,50 @@ fn series_cards(model: ModelSignal, ids: Vec<i64>) -> Element {
 }
 
 fn series_card(model: ModelSignal, id: i64) -> Option<Element> {
-    let row = model
-        .read()
-        .kavita
-        .series
-        .iter()
-        .find(|row| row.series_id == id)
-        .cloned();
-    let row = row?;
-    let cover = model
-        .read()
-        .kavita
-        .covers
-        .get(&id)
-        .cloned()
-        .filter(|url| !url.is_empty());
-    let name = row.name.clone();
+    let (row, cover, picking, server_id, selected) = {
+        let guard = model.read();
+        let row = guard
+            .kavita
+            .series
+            .iter()
+            .find(|row| row.series_id == id)
+            .cloned()?;
+        let cover = guard
+            .kavita
+            .covers
+            .get(&id)
+            .cloned()
+            .filter(|url| !url.is_empty());
+        let picking = guard.collections.is_picking();
+        let server_id = guard.kavita.server_id.clone();
+        let selected = picking
+            && guard
+                .collections
+                .picked_kavita
+                .contains(&(server_id.clone(), id));
+        (row, cover, picking, server_id, selected)
+    };
+    let name = row.name;
+    if picking {
+        return rsx! {
+            button {
+                key: "{id}",
+                class: "f-book",
+                aria_pressed: pressed(selected),
+                onclick: move |_| super::collections::toggle_kavita_pick(model, server_id.clone(), id),
+                span {
+                    class: "f-cover",
+                    if let Some(url) = cover {
+                        img { src: "{url}", alt: "" }
+                    } else {
+                        span { class: "f-cover__fallback", "{name}" }
+                    }
+                }
+                span { class: "f-book__title", "{name}" }
+            }
+        }
+        .into();
+    }
     rsx! {
         button {
             key: "{id}",
@@ -702,9 +764,17 @@ fn series_card(model: ModelSignal, id: i64) -> Option<Element> {
 }
 
 fn detail_panel(model: ModelSignal) -> Element {
-    let title = model.read().kavita.detail_title();
-    let chapters = model.read().kavita.chapters.clone();
-    let empty = if model.read().kavita.reading_chapters {
+    let (title, chapters, reading_chapters, server_id, series_id) = {
+        let guard = model.read();
+        (
+            guard.kavita.detail_title(),
+            guard.kavita.chapters.clone(),
+            guard.kavita.reading_chapters,
+            guard.kavita.server_id.clone(),
+            guard.kavita.detail,
+        )
+    };
+    let empty = if reading_chapters {
         "Reading chapters from Kavita."
     } else {
         "No chapters."
@@ -714,11 +784,12 @@ fn detail_panel(model: ModelSignal) -> Element {
             class: "f-detail-head",
             button {
                 class: "f-btn",
-                onclick: move |_| open_panel(model, "series"),
+                onclick: move |_| leave_detail(model),
                 "Back"
             }
             h2 { class: "f-h2 f-h2--flush", "{title}" }
         }
+        {super::collections::detail_collection_chips(model, server_id, series_id)}
         if chapters.is_empty() {
             p { class: "f-empty", "{empty}" }
         } else {
@@ -1054,6 +1125,7 @@ fn open_panel(mut model: ModelSignal, panel: &'static str) {
     }
     {
         let mut guard = model.write();
+        guard.kavita.bump_detail_epoch();
         guard.kavita.panel = panel.to_owned();
         guard.kavita.page = 0;
         if panel == "settings" {
@@ -1079,13 +1151,92 @@ fn open_library(mut model: ModelSignal, library_id: i64) {
     open_panel(model, "series");
 }
 
-fn open_series(mut model: ModelSignal, series_id: i64) {
-    model.write().kavita.detail = series_id;
-    model.write().kavita.panel = "detail".to_owned();
-    model.write().kavita.reading_chapters = true;
+fn leave_detail(mut model: ModelSignal) {
+    let target = {
+        let mut guard = model.write();
+        let active_epoch = guard.kavita.detail_epoch;
+        let active_server = guard.kavita.server_id.clone();
+        let active_detail = guard.kavita.detail;
+        let matched = guard
+            .kavita
+            .return_collection
+            .as_ref()
+            .filter(|ret| {
+                ret.epoch == active_epoch
+                    && ret.server_id == active_server
+                    && ret.series_id == active_detail
+            })
+            .map(|ret| ret.collection_id.clone());
+        if let Some(collection_id) = matched {
+            guard.kavita.bump_detail_epoch();
+            guard.kavita.on = false;
+            guard.local_view = super::LocalView::Collections;
+            guard.collections.open_id = Some(collection_id.clone());
+            Some(collection_id)
+        } else {
+            None
+        }
+    };
+    if target.is_some() {
+        super::collections::reload_collections(model);
+    } else {
+        open_panel(model, "series");
+    }
+}
+
+pub(super) fn open_series_from_collection(
+    mut model: ModelSignal,
+    server_id: String,
+    series_id: i64,
+    collection_id: String,
+) {
+    let exists = model
+        .read()
+        .servers
+        .iter()
+        .any(|server| server.id == server_id && server.kind == "kavita");
+    if !exists {
+        model.write().status = "That Kavita server is no longer saved.".to_owned();
+        super::collections::reload_collections(model);
+        return;
+    }
+    {
+        let mut guard = model.write();
+        guard.kavita.on = true;
+        guard.kavita.switch_server(server_id);
+    }
+    refresh_kavita(model);
+    open_series_with_return(model, series_id, Some(collection_id));
+}
+
+fn open_series(model: ModelSignal, series_id: i64) {
+    open_series_with_return(model, series_id, None);
+}
+
+fn open_series_with_return(mut model: ModelSignal, series_id: i64, return_to: Option<String>) {
+    let (server_id, epoch) = {
+        let mut guard = model.write();
+        let epoch = guard.kavita.bump_detail_epoch();
+        guard.kavita.detail = series_id;
+        guard.kavita.panel = "detail".to_owned();
+        guard.kavita.reading_chapters = true;
+        let server_id = guard.kavita.server_id.clone();
+        if let Some(collection_id) = return_to {
+            guard.kavita.return_collection = Some(ReturnCollection {
+                collection_id,
+                server_id: server_id.clone(),
+                series_id,
+                epoch,
+            });
+        }
+        (server_id, epoch)
+    };
     load_panel(model, "detail", series_id);
-    let server_id = model.read().kavita.server_id.clone();
     std::thread::spawn(move || {
+        let mutated_before = database()
+            .ok()
+            .and_then(|db| kavita_mirror_mutated(db, &server_id).ok())
+            .unwrap_or(0);
         let outcome = (|| {
             let (base, key, allow) = account(&server_id)?;
             let store = SecretStore::open(&app_files_dir())?;
@@ -1099,20 +1250,59 @@ fn open_series(mut model: ModelSignal, series_id: i64) {
                 series_id,
             )
         })();
+        let mutated_after = database()
+            .ok()
+            .and_then(|db| kavita_mirror_mutated(db, &server_id).ok())
+            .unwrap_or(mutated_before);
         let still_open = {
             let guard = model.read();
-            guard.kavita.detail == series_id && guard.kavita.panel == "detail"
+            guard.kavita.detail_epoch == epoch
+                && guard.kavita.server_id == server_id
+                && guard.kavita.detail == series_id
+                && guard.kavita.panel == "detail"
         };
         if still_open {
             model.write().kavita.reading_chapters = false;
         }
+        let hid = matches!(outcome, Err(SessionError::Hidden)) || mutated_after != mutated_before;
+        if hid {
+            let return_target = {
+                let mut guard = model.write();
+                if guard.kavita.server_id == server_id {
+                    guard.kavita.evict_cover(series_id);
+                }
+                guard.status = match &outcome {
+                    Err(error) => connection_failure(error),
+                    Ok(()) => connection_failure(&SessionError::Hidden),
+                };
+                if still_open {
+                    guard.kavita.return_collection.take().filter(|ret| {
+                        ret.epoch == epoch
+                            && ret.server_id == server_id
+                            && ret.series_id == series_id
+                    })
+                } else {
+                    None
+                }
+            };
+            if let Some(target) = return_target {
+                {
+                    let mut guard = model.write();
+                    guard.kavita.bump_detail_epoch();
+                    guard.kavita.on = false;
+                    guard.local_view = super::LocalView::Collections;
+                    guard.collections.open_id = Some(target.collection_id);
+                }
+                super::collections::reload_collections(model);
+            } else {
+                refresh_kavita(model);
+                super::collections::reload_collections(model);
+            }
+            return;
+        }
         match outcome {
             Ok(()) if still_open => load_panel(model, "detail", series_id),
             Ok(()) => {}
-            Err(SessionError::Hidden) => {
-                model.write().status = connection_failure(&SessionError::Hidden);
-                refresh_kavita(model);
-            }
             Err(error) => {
                 model.write().status = connection_failure(&error);
                 if still_open {
@@ -1177,6 +1367,10 @@ fn open_chapter_page(
     let page = if saved_page >= 0 { saved_page } else { 0 };
     std::thread::spawn(move || {
         let files = app_files_dir();
+        let mutated_before = database()
+            .ok()
+            .and_then(|db| kavita_mirror_mutated(db, &server_id).ok())
+            .unwrap_or(0);
         let outcome = (|| {
             let (base, key, allow) = account(&server_id)?;
             let store = SecretStore::open(&files)?;
@@ -1190,18 +1384,32 @@ fn open_chapter_page(
                 series_id,
             )
         })();
+        let mutated_after = database()
+            .ok()
+            .and_then(|db| kavita_mirror_mutated(db, &server_id).ok())
+            .unwrap_or(mutated_before);
         let resolved_chapter = database()
             .ok()
             .and_then(|db| visible_kavita_chapters(db, &server_id, series_id).ok())
             .and_then(|rows| rows.into_iter().find(|row| row.chapter_id == chapter_id))
             .or(cached_chapter);
+        if matches!(outcome, Err(SessionError::Hidden)) || mutated_after != mutated_before {
+            {
+                let mut guard = model.write();
+                if guard.kavita.server_id == server_id {
+                    guard.kavita.evict_cover(series_id);
+                }
+                guard.status = match &outcome {
+                    Err(error) => connection_failure(error),
+                    Ok(()) => connection_failure(&SessionError::Hidden),
+                };
+            }
+            refresh_kavita(model);
+            super::collections::reload_collections(model);
+            return;
+        }
         match outcome {
             Ok(()) => {}
-            Err(SessionError::Hidden) => {
-                model.write().status = connection_failure(&SessionError::Hidden);
-                refresh_kavita(model);
-                return;
-            }
             Err(error) => {
                 let pages = resolved_chapter.as_ref().map(|row| row.pages).unwrap_or(0);
                 let complete = directory_complete(
@@ -1416,6 +1624,10 @@ fn queue_and_run(mut model: ModelSignal, chapter_id: i64) {
     };
     std::thread::spawn(move || {
         let (server_id, kind, pages, series_id) = queued;
+        let mutated_before = database()
+            .ok()
+            .and_then(|db| kavita_mirror_mutated(db, &server_id).ok())
+            .unwrap_or(0);
         let outcome = (|| {
             let (base, key, allow) = account(&server_id)?;
             let unmetered = !model.read().kavita.wifi_only || link_unmetered();
@@ -1457,11 +1669,23 @@ fn queue_and_run(mut model: ModelSignal, chapter_id: i64) {
                 },
             )
         })();
-        match outcome {
-            Ok(()) => model.write().status = "Download finished.".to_owned(),
-            Err(error) => model.write().status = error.to_string(),
+        let mutated_after = database()
+            .ok()
+            .and_then(|db| kavita_mirror_mutated(db, &server_id).ok())
+            .unwrap_or(mutated_before);
+        let hid = matches!(outcome, Err(SessionError::Hidden)) || mutated_after != mutated_before;
+        {
+            let mut guard = model.write();
+            if hid && guard.kavita.server_id == server_id {
+                guard.kavita.evict_cover(series_id);
+            }
+            guard.status = match &outcome {
+                Ok(()) => "Download finished.".to_owned(),
+                Err(error) => error.to_string(),
+            };
         }
         refresh_kavita(model);
+        super::collections::reload_collections(model);
     });
 }
 
@@ -1561,10 +1785,15 @@ fn save_server(mut model: ModelSignal) {
     })();
     match saved {
         Ok(()) => {
-            model.write().server_secret.clear();
-            model.write().status = "Server saved.".to_owned();
+            {
+                let mut guard = model.write();
+                guard.server_secret.clear();
+                guard.status = "Server saved.".to_owned();
+                guard.kavita.invalidate_covers();
+            }
             super::reload(model);
             refresh_kavita(model);
+            super::collections::reload_collections(model);
         }
         Err(error) => model.write().status = error.to_string(),
     }
@@ -1729,6 +1958,9 @@ fn load_panel(mut model: ModelSignal, panel: &str, detail: i64) {
         }
         Err(error) => model.write().status = error.to_string(),
     }
+    if panel == "detail" {
+        super::collections::reload_collections(model);
+    }
     fetch_covers(model);
 }
 
@@ -1776,8 +2008,16 @@ fn load_view(server_id: &str) -> Result<ViewLists, SessionError> {
 const COVER_LIMIT: usize = 120;
 const COVER_BATCH: usize = 8;
 
-/// Series ids whose covers the current panel shows, in screen order.
+/// Series ids whose covers the current panel or open collection shows, in screen order.
 fn cover_candidates(guard: &AppModel) -> Vec<i64> {
+    if !guard.kavita.on {
+        if guard.local_view == super::LocalView::Collections {
+            return guard
+                .collections
+                .visible_kavita_ids(&guard.query, &guard.kavita.server_id);
+        }
+        return Vec::new();
+    }
     let view = &guard.kavita;
     if view.panel == "home" {
         return view
@@ -1799,14 +2039,14 @@ fn cover_candidates(guard: &AppModel) -> Vec<i64> {
 /// It yields to a sync, which needs the whole link for its 15 MiB: it does not start while one
 /// runs and stops after the batch in flight when one begins. The sync's closing
 /// `refresh_kavita` starts it again.
-fn fetch_covers(mut model: ModelSignal) {
-    let server_id = {
+pub(super) fn fetch_covers(mut model: ModelSignal) {
+    let (server_id, revision) = {
         let mut guard = model.write();
         if guard.kavita.covering || guard.kavita.busy || guard.kavita.server_id.is_empty() {
             return;
         }
         guard.kavita.covering = true;
-        guard.kavita.server_id.clone()
+        (guard.kavita.server_id.clone(), guard.kavita.cover_revision)
     };
     std::thread::spawn(move || {
         let (base, key, allow) = match account(&server_id) {
@@ -1819,24 +2059,31 @@ fn fetch_covers(mut model: ModelSignal) {
             }
         };
         loop {
-            // The flag is cleared under the guard that found nothing left, so a panel change
-            // either sees it still set (and this loop picks the new panel up) or starts again.
-            let wanted = {
+            let (wanted, restart) = {
                 let mut guard = model.write();
-                let wanted = if guard.kavita.on
-                    && !guard.kavita.busy
-                    && guard.kavita.server_id == server_id
-                {
+                let active_view = guard.kavita.on
+                    || (guard.local_view == super::LocalView::Collections
+                        && guard.collections.open_id.is_some());
+                let same_generation =
+                    guard.kavita.server_id == server_id && guard.kavita.cover_revision == revision;
+                let wanted = if active_view && !guard.kavita.busy && same_generation {
                     covers_to_fetch(&cover_candidates(&guard), &guard.kavita.covers, COVER_LIMIT)
                 } else {
                     Vec::new()
                 };
+                let restart = active_view
+                    && !guard.kavita.busy
+                    && !same_generation
+                    && !guard.kavita.server_id.is_empty();
                 if wanted.is_empty() {
                     guard.kavita.covering = false;
                 }
-                wanted
+                (wanted, restart)
             };
             if wanted.is_empty() {
+                if restart {
+                    fetch_covers(model);
+                }
                 return;
             }
             let fetched = wanted
@@ -1851,7 +2098,7 @@ fn fetch_covers(mut model: ModelSignal) {
                 })
                 .collect::<Vec<_>>();
             let mut guard = model.write();
-            if guard.kavita.server_id == server_id {
+            if guard.kavita.server_id == server_id && guard.kavita.cover_revision == revision {
                 for (id, url) in fetched {
                     guard.kavita.covers.insert(id, url);
                 }
